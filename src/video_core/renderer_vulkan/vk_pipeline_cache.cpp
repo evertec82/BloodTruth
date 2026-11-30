@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <filesystem>
+#include <fstream>
 #include <ranges>
 
 #include "common/hash.h"
@@ -31,7 +33,7 @@ constexpr static auto SpirvVersion1_6 = 0x00010600U;
 constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
-    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
+    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 65536},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
 };
@@ -305,6 +307,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .support_fp64_signed_zero_inf_nan_preserve =
             bool(vk12_props.shaderSignedZeroInfNanPreserveFloat64),
         .supports_image_load_store_lod = instance_.IsImageLoadStoreLodSupported(),
+        .supports_non_uniform_image_indexing =
+            (std::getenv("SHADPS4_ENABLE_DYN_IMG") != nullptr) &&
+            instance_.IsNonUniformSampledImageIndexingSupported(),
         .supports_native_cube_calc = instance_.IsAmdGcnShaderSupported(),
         .supports_trinary_minmax = instance_.IsAmdShaderTrinaryMinMaxSupported(),
         .supports_buffer_fp32_atomic_min_max =
@@ -329,28 +334,198 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     };
     WarmUp();
 
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    std::vector<u8> vk_cache_data;
+    {
+        const auto cache_path =
+            Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vk_pipeline_cache.bin";
+        std::error_code ec;
+        if (std::filesystem::exists(cache_path, ec)) {
+            std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
+            if (ifs.is_open()) {
+                const auto sz = ifs.tellg();
+                if (sz > 0 && sz < 256 * 1024 * 1024) {
+                    vk_cache_data.resize(static_cast<size_t>(sz));
+                    ifs.seekg(0);
+                    ifs.read(reinterpret_cast<char*>(vk_cache_data.data()), sz);
+                    if (!ifs) {
+                        vk_cache_data.clear();
+                    }
+                }
+            }
+        }
+    }
+    const vk::PipelineCacheCreateInfo vk_cache_ci{
+        .initialDataSize = vk_cache_data.size(),
+        .pInitialData = vk_cache_data.empty() ? nullptr : vk_cache_data.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(vk_cache_ci);
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    if (!vk_cache_data.empty()) {
+        LOG_INFO(Render_Vulkan, "Loaded Vulkan driver pipeline cache ({} KB)",
+                 vk_cache_data.size() / 1024);
+    }
+
+    const u32 num_workers = std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u);
+    async_workers.reserve(num_workers);
+    for (u32 i = 0; i < num_workers; ++i) {
+        async_workers.emplace_back([this] { AsyncWorkerLoop(); });
+    }
 }
 
-PipelineCache::~PipelineCache() = default;
+PipelineCache::~PipelineCache() {
+    {
+        std::scoped_lock lk{async_mutex};
+        async_stop = true;
+    }
+    async_cv.notify_all();
+    for (auto& worker : async_workers) {
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+    SaveDriverPipelineCache();
+}
 
-const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+void PipelineCache::SaveDriverPipelineCache() {
+    static std::mutex save_mutex;
+    std::unique_lock lk{save_mutex, std::try_to_lock};
+    if (!lk.owns_lock() || !pipeline_cache) {
+        return;
+    }
+    const auto [res, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (res != vk::Result::eSuccess || data.empty()) {
+        return;
+    }
+    const auto dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto tmp_path = dir / "vk_pipeline_cache.bin.tmp";
+    const auto final_path = dir / "vk_pipeline_cache.bin";
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return;
+    }
+    ofs.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    ofs.close();
+    if (ofs) {
+        std::filesystem::rename(tmp_path, final_path, ec);
+    }
+}
+
+void PipelineCache::AsyncWorkerLoop() {
+    for (;;) {
+        AsyncGraphicsJob job{};
+        {
+            std::unique_lock lk{async_mutex};
+            async_cv.wait(lk, [this] { return async_stop || !async_jobs.empty(); });
+            if (async_stop && async_jobs.empty()) {
+                return;
+            }
+            job = std::move(async_jobs.front());
+            async_jobs.pop_front();
+        }
+        auto pipe = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, profile, job.key, *pipeline_cache, job.infos,
+            job.runtime_infos, job.has_fetch_shader ? &job.fetch_shader : nullptr, job.modules,
+            job.sdata, true);
+        job.slot->pipeline = std::move(pipe);
+        job.slot->ready.store(job.slot->pipeline.get(), std::memory_order_release);
+        static std::atomic<u32> completed_count{0};
+        if ((completed_count.fetch_add(1, std::memory_order_relaxed) + 1) % 128u == 0) {
+            SaveDriverPipelineCache();
+        }
+    }
+}
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
+                                                           bool allow_async) {
     draw_indirect_params = params;
     if (!RefreshGraphicsKey()) {
         return nullptr;
     }
+    if (last_graphics_pipeline && last_graphics_key == graphics_key) {
+        return last_graphics_pipeline;
+    }
+    const size_t fast_slot =
+        (graphics_key.stage_hashes[0] ^ graphics_key.stage_hashes[4] ^
+         (static_cast<size_t>(graphics_key.mrt_mask) * 0x9e3779b9ULL)) &
+        63u;
+    auto& fast_entry = graphics_pipeline_fast_cache[fast_slot];
+    if (fast_entry.pipeline && fast_entry.key == graphics_key) {
+        last_graphics_key = graphics_key;
+        last_graphics_pipeline = fast_entry.pipeline;
+        return last_graphics_pipeline;
+    }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     if (is_new) {
+        it.value() = std::make_unique<GraphicsPipelineSlot>();
+        auto* slot = it.value().get();
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
 
+        const bool is_rect_or_quad = graphics_key.prim_type == AmdGpu::PrimitiveType::RectList ||
+                                     graphics_key.prim_type == AmdGpu::PrimitiveType::QuadList;
+        bool has_dynamic_mip = false;
+        if (allow_async) {
+            for (const auto* st : infos) {
+                if (!st) {
+                    continue;
+                }
+                for (const auto& img : st->images) {
+                    if (img.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+                        has_dynamic_mip = true;
+                        break;
+                    }
+                }
+                if (has_dynamic_mip) {
+                    break;
+                }
+            }
+        }
+        const bool can_async = allow_async && instance.IsVertexInputDynamicState() &&
+                               !EmulatorSettings.IsShaderCollect() &&
+                               !EmulatorSettings.IsPipelineCacheEnabled() && !is_rect_or_quad &&
+                               !has_dynamic_mip && infos[u32(Shader::SwStage::Fragment)] != nullptr;
+        if (can_async) {
+            AsyncGraphicsJob job{};
+            job.slot = slot;
+            job.key = graphics_key;
+            job.infos = infos;
+            job.runtime_infos = runtime_infos;
+            if (fetch_shader) {
+                job.fetch_shader = *fetch_shader;
+                job.has_fetch_shader = true;
+            }
+            job.modules = modules;
+            const bool has_fs = infos[u32(Shader::SwStage::Fragment)] != nullptr;
+            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+            const bool sample_shading =
+                has_fs &&
+                (fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena);
+            job.sdata.multisampling = {
+                .rasterizationSamples = LiverpoolToVK::NumSamples(
+                    graphics_key.num_samples,
+                    instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
+                .sampleShadingEnable = sample_shading,
+                .minSampleShading = sample_shading ? 1.0f : 0.0f,
+            };
+            {
+                std::scoped_lock lk{async_mutex};
+                async_jobs.push_back(std::move(job));
+            }
+            async_cv.notify_one();
+            ++num_new_pipelines;
+            return nullptr;
+        }
+
         GraphicsPipeline::SerializationSupport sdata{};
-        it.value() = std::make_unique<GraphicsPipeline>(
+        slot->pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
             runtime_infos, fetch_shader, modules, sdata, false);
+        slot->ready.store(slot->pipeline.get(), std::memory_order_release);
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -364,12 +539,23 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
     }
-    return it->second.get();
+    const GraphicsPipeline* ready_pipe = it->second->ready.load(std::memory_order_acquire);
+    if (!ready_pipe) {
+        return nullptr;
+    }
+    fast_entry.key = graphics_key;
+    fast_entry.pipeline = ready_pipe;
+    last_graphics_key = graphics_key;
+    last_graphics_pipeline = ready_pipe;
+    return last_graphics_pipeline;
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
     if (!RefreshComputeKey()) {
         return nullptr;
+    }
+    if (last_compute_pipeline && last_compute_key == compute_key) {
+        return last_compute_pipeline;
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
     if (is_new) {
@@ -388,7 +574,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             module_related_pipelines[m].emplace_back(compute_key);
         }
     }
-    return it->second.get();
+    last_compute_key = compute_key;
+    last_compute_pipeline = it->second.get();
+    return last_compute_pipeline;
 }
 
 bool PipelineCache::RefreshGraphicsKey() {
@@ -657,12 +845,24 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage stage, SwStage l_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(stage, l_stage);
-    auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
-    if (new_program) {
-        it_pgm.value() = std::make_unique<Program>();
+    auto& fast_pgm = program_fast_cache[(params.hash ^ (params.hash >> 16)) & 255u];
+    Program* program_ptr = (fast_pgm.program && fast_pgm.hash == params.hash) ? fast_pgm.program : nullptr;
+    if (!program_ptr) {
+        auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
+        if (new_program) {
+            it_pgm.value() = std::make_unique<Program>();
+        }
+        program_ptr = it_pgm.value().get();
+        fast_pgm = {params.hash, program_ptr};
     }
-    auto& program = *it_pgm.value();
-    for (size_t idx = 0; idx < program.modules.size(); ++idx) {
+    auto& program = *program_ptr;
+    const bool is_tess =
+        l_stage == SwStage::TessellationControl || l_stage == SwStage::TessellationEval;
+    const size_t num_modules = program.modules.size();
+    const size_t start_idx = program.last_matched_idx < num_modules ? program.last_matched_idx : 0;
+    for (size_t step = 0; step < num_modules; ++step) {
+        const size_t idx = (start_idx + step) < num_modules ? (start_idx + step)
+                                                            : (start_idx + step - num_modules);
         auto& candidate = program.modules[idx];
         if (!candidate.info || candidate.spec.runtime_info != runtime_info) {
             continue;
@@ -671,8 +871,11 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage stage, SwStage l_stage,
         info.pgm_base = params.Base();
         info.user_data = params.user_data;
         info.RefreshFlatBuf();
-        const auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-        if (candidate.spec == spec) {
+        const bool matched =
+            is_tess ? (candidate.spec == Shader::StageSpecialization(info, runtime_info, profile, binding))
+                    : candidate.spec.Matches(info, runtime_info, binding);
+        if (matched) {
+            program.last_matched_idx = idx;
             info.AddBindings(binding);
             if (!candidate.spec.fetch_shader_data.Empty()) {
                 fetch_shader = &candidate.spec.fetch_shader_data;
@@ -710,6 +913,8 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         }
     }
     if (module_related_pipelines.contains(module)) {
+        last_graphics_pipeline = nullptr;
+        last_compute_pipeline = nullptr;
         auto& pipeline_keys = module_related_pipelines[module];
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {

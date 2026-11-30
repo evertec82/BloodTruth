@@ -101,7 +101,7 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
         case Opcode::S_NOT_B64:
             return S_NOT_B64(inst);
         case Opcode::S_WQM_B64:
-            break;
+            return S_WQM_B64(inst);
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
         case Opcode::S_BCNT1_I32_B32:
@@ -537,6 +537,24 @@ void Translator::S_NOT_B64(const GcnInst& inst) {
     const IR::U64 result = ir.BitwiseNot(src0);
     ir.SetScc(ir.InverseBallot(result));
     SetDst64(inst.dst[0], result);
+}
+
+void Translator::S_WQM_B64(const GcnInst& inst) {
+    if (inst.dst[0].field == OperandField::ExecLo && inst.src[0].field == OperandField::ExecLo) {
+        return;
+    }
+    const IR::U64 src0{GetSrc64(inst.src[0])};
+    // Expand each 4-bit aligned quad: if any lane in the quad is active, set all 4 bits.
+    const IR::U64 pair_or = ir.BitwiseOr(
+        ir.ShiftRightLogical(ir.BitwiseAnd(src0, ir.Imm64(0xAAAAAAAAAAAAAAAAULL)), ir.Imm32(1U)),
+        ir.BitwiseAnd(src0, ir.Imm64(0x5555555555555555ULL)));
+    const IR::U64 quad_bit =
+        ir.BitwiseAnd(ir.BitwiseOr(ir.ShiftRightLogical(pair_or, ir.Imm32(2U)), pair_or),
+                      ir.Imm64(0x1111111111111111ULL));
+    const IR::U64 quad_2 = ir.BitwiseOr(quad_bit, ir.ShiftLeftLogical(quad_bit, ir.Imm32(1U)));
+    const IR::U64 result = ir.BitwiseOr(quad_2, ir.ShiftLeftLogical(quad_2, ir.Imm32(2U)));
+    SetDst64(inst.dst[0], result);
+    ir.SetScc(ir.INotEqual(result, ir.Imm64(0ULL)));
 }
 
 void Translator::S_BREV_B32(const GcnInst& inst) {

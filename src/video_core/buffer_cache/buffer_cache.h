@@ -101,7 +101,29 @@ public:
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
     /// Synchronizes all buffers needed for DMA.
-    void SynchronizeDmaBuffers(const std::function<void(const Buffer*, u64, u64)>& on_range);
+    void EnsureDmaSynced() {
+        fault_process_pending = true;
+        if (dma_sync_dirty.load(std::memory_order_acquire)) [[unlikely]] {
+            SyncDmaRangesIfDirty();
+        }
+    }
+
+    [[nodiscard]] u64 DmaEpoch() const noexcept {
+        return dma_epoch;
+    }
+
+    template <typename Func>
+    void ForEachDmaRange(Func&& on_range) const {
+        for (const auto& ar : dma_arena_ranges) {
+            on_range(ar.arena, ar.start, ar.end - ar.start);
+        }
+    }
+
+    template <typename Func>
+    void SynchronizeDmaBuffers(Func&& on_range) {
+        EnsureDmaSynced();
+        ForEachDmaRange(std::forward<Func>(on_range));
+    }
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -123,6 +145,8 @@ private:
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+
+    void SyncDmaRangesIfDirty();
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
 
@@ -165,6 +189,20 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    struct DmaArenaRange {
+        const Buffer* arena;
+        u64 start;
+        u64 end;
+    };
+    boost::container::small_vector<DmaArenaRange, 8> dma_arena_ranges;
+    struct ResidentCacheEntry {
+        u64 first_block{};
+        u64 last_block{};
+        bool valid{};
+    };
+    std::array<ResidentCacheEntry, 256> resident_fast_cache{};
+    std::atomic<bool> dma_sync_dirty{true};
+    u64 dma_epoch{1};
 
     u32 arena_memory_type_index{};
     u32 block_size{};

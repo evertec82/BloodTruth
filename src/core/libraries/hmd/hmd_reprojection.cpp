@@ -46,6 +46,8 @@ struct Reprojection {
     u32 submitted_frames{};
     UserEvent start_event;
     UserEvent end_event;
+    bool pending_end{};
+    std::chrono::steady_clock::time_point pending_end_at{};
 };
 
 Reprojection g_reprojection;
@@ -63,9 +65,10 @@ Core::Vr::Fov FovFromUv(const OrbisHmdReprojectionEyeUv& left_eye) {
 
 } // namespace
 
-void OnVblank() {
+void OnVblank(bool defer_end) {
     UserEvent start_event;
     UserEvent end_event;
+    bool fire_end_now = !defer_end;
     {
         std::scoped_lock lock{g_reprojection.mutex};
         if (!g_reprojection.initialized) {
@@ -73,8 +76,35 @@ void OnVblank() {
         }
         start_event = g_reprojection.start_event;
         end_event = g_reprojection.end_event;
+        if (defer_end && end_event.is_set) {
+            // Stagger reprojection start and end within the same VBlank so guest threads
+            // that wait sequentially on start_event then end_event complete both in one refresh.
+            g_reprojection.pending_end = true;
+            g_reprojection.pending_end_at =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+        } else {
+            g_reprojection.pending_end = false;
+        }
     }
     start_event.Trigger();
+    if (fire_end_now) {
+        end_event.Trigger();
+    }
+}
+
+void OnTick() {
+    UserEvent end_event;
+    {
+        std::scoped_lock lock{g_reprojection.mutex};
+        if (!g_reprojection.initialized || !g_reprojection.pending_end) {
+            return;
+        }
+        if (std::chrono::steady_clock::now() < g_reprojection.pending_end_at) {
+            return;
+        }
+        g_reprojection.pending_end = false;
+        end_event = g_reprojection.end_event;
+    }
     end_event.Trigger();
 }
 

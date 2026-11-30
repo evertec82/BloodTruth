@@ -156,11 +156,16 @@ public:
         SmallVector<ImageViewInfo, 2> image_view_infos;
         SmallVector<ImageViewId, 2> image_view_ids;
         u32 num_samples;
+        bool partial_clean_valid{};
+        SubresourceRange partial_clean_range{};
+        vk::ImageLayout partial_clean_layout{vk::ImageLayout::eUndefined};
+        vk::AccessFlags2 partial_clean_access{vk::AccessFlagBits2::eNone};
     };
     SmallVector<BackingImage, 2> backing_images;
     BackingImage* backing{};
     u64 image_uid{};
     u64 lru_id{};
+    u64 lru_tick{std::numeric_limits<u64>::max()};
     u64 tick_accessed_last{};
     u64 hash{};
 

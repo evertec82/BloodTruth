@@ -1,4 +1,9 @@
-param([Parameter(Mandatory=$true)][int]$GameProcessId, [Parameter(Mandatory=$true)][string]$InstallPath, [ValidateSet('High','Ultra8x')][string]$Resolution='High', [switch]$Once)
+param(
+    [Parameter(Mandatory=$true)][int]$GameProcessId,
+    [Parameter(Mandatory=$true)][string]$InstallPath,
+    [ValidateSet('Native','1.25x','High','1.75x','2.0x','2.25x','2.5x','Ultra8x','3.0x')][string]$Resolution='Native',
+    [switch]$Once
+)
 $ErrorActionPreference='Stop'
 $report=Join-Path $InstallPath 'user/log/native-resolution.log'
 Add-Type @'
@@ -11,17 +16,28 @@ public static class NativeResolutionMemory {
  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
 }
 '@
-$renderScale=[float]$(if ($Resolution -eq 'Ultra8x') { [Math]::Sqrt(8) } else { 1.5 })
+$scaleMap=@{
+ 'Native'  = [float]1.0
+ '1.25x'   = [float]1.25
+ 'High'    = [float]1.5
+ '1.75x'   = [float]1.75
+ '2.0x'    = [float]2.0
+ '2.25x'   = [float]2.25
+ '2.5x'    = [float]2.5
+ 'Ultra8x' = [float][Math]::Sqrt(8)
+ '3.0x'    = [float]3.0
+}
+$renderScale=$scaleMap[$Resolution]
 $handle=[IntPtr]::Zero
 function Read-Memory([long]$Address,[int]$Size) {
  $bytes=New-Object byte[] $Size; $count=[UIntPtr]::Zero
- if (-not [NativeResolutionMemory]::ReadProcessMemory($handle,[IntPtr]$Address,$bytes,[UIntPtr]$Size,[ref]$count) -or $count.ToUInt64() -ne $Size) { throw 'Resolution settings are not readable yet.' }
+ if (-not [NativeResolutionMemory]::ReadProcessMemory($handle,[IntPtr]$Address,$bytes,[UIntPtr][uint64]$Size,[ref]$count) -or $count.ToUInt64() -ne $Size) { throw 'Resolution settings are not readable yet.' }
  return ,$bytes
 }
 function Read-Pointer([long]$Address) { [BitConverter]::ToInt64((Read-Memory $Address 8),0) }
 function Write-Memory([long]$Address,[byte[]]$Bytes) {
  $count=[UIntPtr]::Zero
- if (-not [NativeResolutionMemory]::WriteProcessMemory($handle,[IntPtr]$Address,$Bytes,[UIntPtr]$Bytes.Length,[ref]$count) -or $count.ToUInt64() -ne $Bytes.Length) { throw 'Could not apply native resolution.' }
+ if (-not [NativeResolutionMemory]::WriteProcessMemory($handle,[IntPtr]$Address,$Bytes,[UIntPtr][uint64]$Bytes.Length,[ref]$count) -or $count.ToUInt64() -ne $Bytes.Length) { throw 'Could not apply native resolution.' }
 }
 try {
  $game=Get-Process -Id $GameProcessId
@@ -61,7 +77,7 @@ try {
    if ($adaptive[0] -gt 1) { throw 'Unexpected adaptive-resolution value.' }
    foreach ($offset in @(0,4,8)) {
     $value=[BitConverter]::ToSingle($scales,$offset)
-    if ([float]::IsNaN($value) -or $value -lt 0 -or $value -gt 3) { throw 'Unexpected native render scale.' }
+    if ([float]::IsNaN($value) -or $value -lt 0 -or $value -gt 4) { throw 'Unexpected native render scale.' }
    }
    $desired=[BitConverter]::GetBytes($renderScale)
    if ($adaptive[0] -ne 0) { Write-Memory ($settings+0xa5) ([byte[]]@(0)) }
@@ -85,4 +101,3 @@ try {
 } finally {
  if ($handle -ne [IntPtr]::Zero) { [void][NativeResolutionMemory]::CloseHandle($handle) }
 }
-

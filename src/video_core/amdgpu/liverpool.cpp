@@ -77,13 +77,16 @@ Liverpool::~Liverpool() {
 
 void Liverpool::ProcessCommands() {
     // Process incoming commands with high priority
-    while (num_commands) {
+    while (num_commands.load(std::memory_order_relaxed) != 0) {
         Common::UniqueFunction<void> callback{};
         {
             std::scoped_lock lk{submit_mutex};
+            if (command_queue.empty()) {
+                break;
+            }
             callback = std::move(command_queue.front());
             command_queue.pop();
-            --num_commands;
+            num_commands.fetch_sub(1, std::memory_order_release);
         }
         callback();
     }
@@ -155,7 +158,16 @@ void Liverpool::Process(std::stop_token stoken) {
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_ENTER(ccb_task_name);
 
-    while (!ccb.empty()) {
+    boost::container::small_vector<std::span<const u32>, 8> ib_stack;
+    for (;;) {
+        while (ccb.empty()) {
+            if (ib_stack.empty()) {
+                FIBER_EXIT;
+                co_return;
+            }
+            ccb = ib_stack.back();
+            ib_stack.pop_back();
+        }
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
@@ -197,16 +209,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::IndirectBufferConst: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task =
-                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
-            RESUME_CE(task);
-
-            while (!task.handle.done()) {
-                YIELD_CE();
-                RESUME_CE(task);
+            auto next_ccb = NextPacket(ccb, header->type3.NumWords() + 1);
+            if (!next_ccb.empty()) {
+                ib_stack.push_back(next_ccb);
             }
-            task.handle.destroy();
-            break;
+            ccb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
+            continue;
         }
         default:
             const u32 count = header->type3.NumWords();
@@ -234,8 +242,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         RESUME_GFX(ce_task);
     }
 
-    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
-    while (!dcb.empty()) {
+    auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    boost::container::small_vector<std::pair<std::span<const u32>, uintptr_t>, 8> ib_stack;
+    for (;;) {
+        while (dcb.empty()) {
+            if (ib_stack.empty()) {
+                goto gfx_done;
+            }
+            std::tie(dcb, base_addr) = ib_stack.back();
+            ib_stack.pop_back();
+        }
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -411,7 +427,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::SetPredication: {
-                LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION (further messages suppressed)");
+                }
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -797,16 +817,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-                auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
-                RESUME_GFX(task);
-
-                while (!task.handle.done()) {
-                    YIELD_GFX();
-                    RESUME_GFX(task);
+                auto next_dcb = NextPacket(dcb, header->type3.NumWords() + 1);
+                if (!next_dcb.empty()) {
+                    ib_stack.emplace_back(next_dcb, base_addr);
                 }
-                task.handle.destroy();
-                break;
+                dcb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
+                base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+                continue;
             }
             case PM4ItOpcode::IncrementDeCounter: {
                 ++cblock.de_count;
@@ -856,6 +873,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             break;
         }
     }
+gfx_done:
 
     if (ce_task.handle) {
         while (!ce_task.handle.done()) {

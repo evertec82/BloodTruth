@@ -57,6 +57,38 @@ public:
 
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+        // Coalesce single-page CPU write faults to a 256 KB window (1 RegionManager word) of clean,
+        // non-GPU-modified buffer pages to drastically reduce Windows VEH + VirtualProtect overhead.
+        if (size <= BYTES_PER_PAGE) {
+            constexpr u64 CoalesceBytes = 256_KB;
+            const u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+            if (auto* manager = top_tier[page_index]; manager) {
+                const u64 offset = cpu_addr & HIGHER_PAGE_MASK;
+                const u64 win_offset = offset & ~(CoalesceBytes - 1);
+                if (readbacks_mode == GpuReadbacksMode::Disabled) {
+                    manager->template ChangeRegionState<StateOp::Set, StateOp::None>(win_offset,
+                                                                                     CoalesceBytes);
+                    return;
+                }
+                const auto single_bounds = manager->GetBounds(offset, size);
+                manager->Lock(single_bounds);
+                const bool modified = manager->template IsRegionModified<Type::GPU>(offset, size);
+                if (!modified) {
+                    if (!manager->template IsRegionModified<Type::GPU>(win_offset, CoalesceBytes)) {
+                        manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(
+                            win_offset, CoalesceBytes);
+                    } else {
+                        manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(
+                            offset, size);
+                    }
+                }
+                manager->Unlock(single_bounds);
+                if (modified) {
+                    on_flush();
+                }
+            }
+            return;
+        }
         if (readbacks_mode == GpuReadbacksMode::Disabled) {
             return MarkRegionAsCpuModified(cpu_addr, size);
         }

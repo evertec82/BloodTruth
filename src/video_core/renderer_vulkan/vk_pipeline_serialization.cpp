@@ -234,9 +234,11 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     ASSERT(is_new);
 
-    it.value() = std::make_unique<GraphicsPipeline>(
+    it.value() = std::make_unique<GraphicsPipelineSlot>();
+    it.value()->pipeline = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
         runtime_infos, fetch_shader, modules, sdata, true);
+    it.value()->ready.store(it.value()->pipeline.get(), std::memory_order_release);
 
     infos.fill(nullptr);
     modules.fill(nullptr);

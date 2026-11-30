@@ -116,7 +116,14 @@ public:
 
     u32 Add(const ImageResource& desc) {
         const u32 index{Add(image_resources, desc, [&desc](const auto& existing) {
-            return desc.sharp_fetch == existing.sharp_fetch && desc.is_array == existing.is_array &&
+            return desc.sharp_fetch == existing.sharp_fetch &&
+                   desc.dynamic_table_fetch == existing.dynamic_table_fetch &&
+                   desc.dynamic_table_size == existing.dynamic_table_size &&
+                   desc.dynamic_table_stride == existing.dynamic_table_stride &&
+                   desc.dynamic_table_field_offset == existing.dynamic_table_field_offset &&
+                   desc.dynamic_table_indirect_ptr == existing.dynamic_table_indirect_ptr &&
+                   desc.is_depth == existing.is_depth &&
+                   desc.is_array == existing.is_array &&
                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
                    desc.constant_mip_index == existing.constant_mip_index &&
                    desc.post_op == existing.post_op;
@@ -229,6 +236,215 @@ void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors
     inst.SetArg(0, ir.Imm32(buffer_binding));
 }
 
+struct DynamicTableMatch {
+    SharpFetch<AmdGpu::Buffer> table_fetch{};
+    IR::Value index{};
+    u16 stride{};
+    u16 field_offset{};
+    bool indirect_ptr{};
+};
+
+static bool ExtractTableFetchFromArg(const Info& info, const IR::Value& table_arg,
+                                     SharpFetch<AmdGpu::Buffer>& out_fetch) {
+    if (table_arg.IsImmediate()) {
+        if (table_arg.U32() >= info.buffers.size()) {
+            return false;
+        }
+        out_fetch = info.buffers[table_arg.U32()].sharp_fetch;
+    } else {
+        const auto* table_inst = table_arg.TryInst();
+        if (!table_inst || table_inst->GetOpcode() != IR::Opcode::CompositeConstructU32x4) {
+            return false;
+        }
+        SharpReference table_ref{};
+        table_ref.num_dwords = 4;
+        for (u32 i = 0; i < 4; ++i) {
+            table_ref.dwords[i] = table_inst->Arg(i);
+        }
+        out_fetch = ConstructSharpFetch<AmdGpu::Buffer>(table_ref);
+    }
+    return out_fetch.summary != SharpFetch<AmdGpu::Buffer>::Summary::Invalid;
+}
+
+static bool TryExtractDynamicImageTable(const Info& info, const SharpReference& sharp,
+                                        DynamicTableMatch& out) {
+    if (sharp.num_dwords != 8) {
+        return false;
+    }
+    const auto* load0 = sharp.dwords[0].TryInst();
+    if (!load0) {
+        return false;
+    }
+
+    // Pattern A: Inline T# table via ReadConstBuffer(table, (idx * 32) >> 2 + 0..7)
+    if (load0->GetOpcode() == IR::Opcode::ReadConstBuffer &&
+        load0->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0) {
+        const IR::Value table_arg0 = load0->Arg(0);
+        const auto* base_off_inst = load0->Arg(1).TryInst();
+        if (!base_off_inst) {
+            return false;
+        }
+        for (u32 k = 1; k < 8; ++k) {
+            const auto* loadk = sharp.dwords[k].TryInst();
+            if (!loadk || loadk->GetOpcode() != IR::Opcode::ReadConstBuffer ||
+                loadk->Flags<IR::BufferInstInfo>().flatbuf_off_dw != 0) {
+                return false;
+            }
+            if (table_arg0.IsImmediate()) {
+                if (!loadk->Arg(0).IsImmediate() || loadk->Arg(0).U32() != table_arg0.U32()) {
+                    return false;
+                }
+            } else if (loadk->Arg(0).TryInst() != table_arg0.TryInst()) {
+                return false;
+            }
+            const auto* addk = loadk->Arg(1).TryInst();
+            if (!addk || addk->GetOpcode() != IR::Opcode::IAdd32) {
+                return false;
+            }
+            const bool match_a = addk->Arg(0).TryInst() == base_off_inst &&
+                                 addk->Arg(1).IsImmediate() && addk->Arg(1).U32() == k;
+            const bool match_b = addk->Arg(1).TryInst() == base_off_inst &&
+                                 addk->Arg(0).IsImmediate() && addk->Arg(0).U32() == k;
+            if (!match_a && !match_b) {
+                return false;
+            }
+        }
+        IR::Value index_val{};
+        if (base_off_inst->GetOpcode() == IR::Opcode::ShiftRightLogical32 &&
+            base_off_inst->Arg(1).IsImmediate() && base_off_inst->Arg(1).U32() == 2) {
+            if (const auto* mul = base_off_inst->Arg(0).TryInst();
+                mul && mul->GetOpcode() == IR::Opcode::IMul32) {
+                if (mul->Arg(1).IsImmediate() && mul->Arg(1).U32() == 32) {
+                    index_val = mul->Arg(0);
+                } else if (mul->Arg(0).IsImmediate() && mul->Arg(0).U32() == 32) {
+                    index_val = mul->Arg(1);
+                }
+            }
+        } else if (base_off_inst->GetOpcode() == IR::Opcode::IMul32) {
+            if (base_off_inst->Arg(1).IsImmediate() && base_off_inst->Arg(1).U32() == 8) {
+                index_val = base_off_inst->Arg(0);
+            } else if (base_off_inst->Arg(0).IsImmediate() && base_off_inst->Arg(0).U32() == 8) {
+                index_val = base_off_inst->Arg(1);
+            }
+        } else if (base_off_inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32 &&
+                   base_off_inst->Arg(1).IsImmediate() && base_off_inst->Arg(1).U32() == 3) {
+            index_val = base_off_inst->Arg(0);
+        }
+        if (index_val.IsEmpty()) {
+            return false;
+        }
+        SharpFetch<AmdGpu::Buffer> table_fetch{};
+        if (!ExtractTableFetchFromArg(info, table_arg0, table_fetch)) {
+            return false;
+        }
+        out = DynamicTableMatch{
+            .table_fetch = table_fetch,
+            .index = index_val,
+            .stride = 32,
+            .field_offset = 0,
+            .indirect_ptr = false,
+        };
+        return true;
+    }
+
+    // Pattern B: Indirect 64-bit T# pointer table:
+    //   ReadConst(flags=0) %ptr, #0..#7
+    //   %ptr = CompositeConstructU32x2(%lo, %hi)
+    //   %lo  = ReadConstBuffer(%table, ((idx * stride) + field_offset) >> 2)
+    //   %hi  = ReadConstBuffer(%table, (((idx * stride) + field_offset) >> 2) + 1)
+    if (load0->GetOpcode() == IR::Opcode::ReadConst && load0->Flags<SharpLocation>() == 0 &&
+        load0->Arg(1).IsImmediate() && load0->Arg(1).U32() == 0) {
+        const auto* ptr_inst = load0->Arg(0).TryInst();
+        if (!ptr_inst || ptr_inst->GetOpcode() != IR::Opcode::CompositeConstructU32x2) {
+            return false;
+        }
+        for (u32 k = 1; k < 8; ++k) {
+            const auto* loadk = sharp.dwords[k].TryInst();
+            if (!loadk || loadk->GetOpcode() != IR::Opcode::ReadConst ||
+                loadk->Flags<SharpLocation>() != 0 || loadk->Arg(0).TryInst() != ptr_inst ||
+                !loadk->Arg(1).IsImmediate() || loadk->Arg(1).U32() != k) {
+                return false;
+            }
+        }
+        const auto* lo = ptr_inst->Arg(0).TryInst();
+        const auto* hi = ptr_inst->Arg(1).TryInst();
+        if (!lo || !hi || lo->GetOpcode() != IR::Opcode::ReadConstBuffer ||
+            hi->GetOpcode() != IR::Opcode::ReadConstBuffer) {
+            return false;
+        }
+        const IR::Value table_arg = lo->Arg(0);
+        if (table_arg.IsImmediate()) {
+            if (!hi->Arg(0).IsImmediate() || hi->Arg(0).U32() != table_arg.U32()) {
+                return false;
+            }
+        } else if (hi->Arg(0).TryInst() != table_arg.TryInst()) {
+            return false;
+        }
+        const auto* off_lo = lo->Arg(1).TryInst();
+        const auto* off_hi = hi->Arg(1).TryInst();
+        if (!off_lo || !off_hi || off_hi->GetOpcode() != IR::Opcode::IAdd32) {
+            return false;
+        }
+        const bool hi_ok = (off_hi->Arg(0).TryInst() == off_lo && off_hi->Arg(1).IsImmediate() &&
+                            off_hi->Arg(1).U32() == 1) ||
+                           (off_hi->Arg(1).TryInst() == off_lo && off_hi->Arg(0).IsImmediate() &&
+                            off_hi->Arg(0).U32() == 1);
+        if (!hi_ok) {
+            return false;
+        }
+        if (off_lo->GetOpcode() != IR::Opcode::ShiftRightLogical32 ||
+            !off_lo->Arg(1).IsImmediate() || off_lo->Arg(1).U32() != 2) {
+            return false;
+        }
+        const auto* byte_off = off_lo->Arg(0).TryInst();
+        if (!byte_off) {
+            return false;
+        }
+        u32 field_offset = 0;
+        const IR::Inst* mul_inst = byte_off;
+        if (byte_off->GetOpcode() == IR::Opcode::IAdd32) {
+            if (byte_off->Arg(1).IsImmediate()) {
+                field_offset = byte_off->Arg(1).U32();
+                mul_inst = byte_off->Arg(0).TryInst();
+            } else if (byte_off->Arg(0).IsImmediate()) {
+                field_offset = byte_off->Arg(0).U32();
+                mul_inst = byte_off->Arg(1).TryInst();
+            } else {
+                return false;
+            }
+        }
+        if (!mul_inst || mul_inst->GetOpcode() != IR::Opcode::IMul32) {
+            return false;
+        }
+        IR::Value index_val{};
+        u32 stride = 0;
+        if (mul_inst->Arg(1).IsImmediate()) {
+            index_val = mul_inst->Arg(0);
+            stride = mul_inst->Arg(1).U32();
+        } else if (mul_inst->Arg(0).IsImmediate()) {
+            index_val = mul_inst->Arg(1);
+            stride = mul_inst->Arg(0).U32();
+        }
+        if (index_val.IsEmpty() || stride < 8 || stride > 4096 || field_offset + 8 > stride) {
+            return false;
+        }
+        SharpFetch<AmdGpu::Buffer> table_fetch{};
+        if (!ExtractTableFetchFromArg(info, table_arg, table_fetch)) {
+            return false;
+        }
+        out = DynamicTableMatch{
+            .table_fetch = table_fetch,
+            .index = index_val,
+            .stride = static_cast<u16>(stride),
+            .field_offset = static_cast<u16>(field_offset),
+            .indirect_ptr = true,
+        };
+        return true;
+    }
+
+    return false;
+}
+
 void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                      const Profile& profile) {
     IR::Inst& inst = *resource.user;
@@ -241,8 +457,23 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
     // need fallback (TODO is this 100% true?)
     const bool needs_mip_storage_fallback =
         inst_info.has_lod && is_written && !profile.supports_image_load_store_lod;
+
+    DynamicTableMatch dyn_match{};
+    const bool is_dynamic_table =
+        !is_written && !is_atomic && !inst_info.is_r128 &&
+        profile.supports_non_uniform_image_indexing &&
+        TryExtractDynamicImageTable(info, resource.sharps[0], dyn_match);
+    const IR::Value dynamic_index = dyn_match.index;
+
     ImageResource image_res = {
-        .sharp_fetch = ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+        .sharp_fetch = is_dynamic_table ? SharpFetch<AmdGpu::Image>{}
+                                        : ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+        .dynamic_table_fetch = dyn_match.table_fetch,
+        .dynamic_table_size =
+            static_cast<u16>(is_dynamic_table ? MAX_DYNAMIC_IMAGE_TABLE_SIZE : 0),
+        .dynamic_table_stride = dyn_match.stride,
+        .dynamic_table_field_offset = dyn_match.field_offset,
+        .dynamic_table_indirect_ptr = dyn_match.indirect_ptr,
         .is_depth = bool(inst_info.is_depth),
         .is_atomic = is_atomic,
         .is_array = bool(inst_info.is_array),
@@ -333,9 +564,18 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
                 lod_prod.IsEmpty() ? UNKNOWN_LOCATION : SharpLocationFromSource(lod_prod.Inst()),
             .is_depth = bool(inst_info.is_depth), // true for the _C (compare) opcodes
         });
-        inst.SetArg(0, ir.Imm32(image_binding | sampler_binding << 16));
+        const u32 static_handle = image_binding | (sampler_binding << 16);
+        if (is_dynamic_table) {
+            inst.SetArg(0, ir.CompositeConstruct(ir.Imm32(static_handle), IR::U32{dynamic_index}));
+        } else {
+            inst.SetArg(0, ir.Imm32(static_handle));
+        }
     } else {
-        inst.SetArg(0, ir.Imm32(image_binding));
+        if (is_dynamic_table) {
+            inst.SetArg(0, ir.CompositeConstruct(ir.Imm32(image_binding), IR::U32{dynamic_index}));
+        } else {
+            inst.SetArg(0, ir.Imm32(image_binding));
+        }
     }
 }
 
@@ -642,7 +882,8 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
                           const AmdGpu::Image& image) {
     const auto handle = inst.Arg(0);
-    const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
+    const u32 static_handle = handle.IsImmediate() ? handle.U32() : handle.Inst()->Arg(0).U32();
+    const auto& sampler_res = info.samplers[(static_handle >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
@@ -838,7 +1079,9 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     }
 
     const auto image_handle = inst.Arg(0);
-    const auto binding_index = image_handle.U32() & 0xFFFF;
+    const u32 static_handle =
+        image_handle.IsImmediate() ? image_handle.U32() : image_handle.Inst()->Arg(0).U32();
+    const auto binding_index = static_handle & 0xFFFF;
     const auto& image_res = info.images[binding_index];
     auto image = image_res.GetSharp(info);
 

@@ -1310,7 +1310,11 @@ int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload() {
 }
 
 int PS4_SYSV_ABI sceGnmRequestMipStatsReportAndReset() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        LOG_ERROR(Lib_GnmDriver, "(STUBBED) called (further messages suppressed)");
+    }
     return ORBIS_OK;
 }
 

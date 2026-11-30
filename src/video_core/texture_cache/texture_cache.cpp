@@ -76,11 +76,15 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 TextureCache::~TextureCache() = default;
 
 void TextureCache::ProcessDownloadImages() {
+    if (!has_download_images.load(std::memory_order_acquire)) {
+        return;
+    }
     std::unique_lock lk{download_images_mutex};
     for (const ImageId image_id : download_images) {
         DownloadImageMemory(image_id, true);
     }
     download_images.clear();
+    has_download_images.store(false, std::memory_order_release);
 }
 
 void TextureCache::RecordFrameTarget(ImageId image_id) {
@@ -112,7 +116,8 @@ void TextureCache::CaptureFrameTargets(bool requested) {
         }
         auto& image = slot_images[id];
         const auto& info = image.info;
-        if (image.image_uid != uid || info.num_samples != 1 || info.size.depth != 1) {
+        if (image.image_uid != uid || info.num_samples != 1 || info.size.depth != 1 ||
+            info.props.is_depth) {
             continue;
         }
         u32 bytes_per_pixel{};
@@ -136,14 +141,17 @@ void TextureCache::CaptureFrameTargets(bool requested) {
         case vk::Format::eR16Sfloat:
             bytes_per_pixel = 2;
             break;
+        case vk::Format::eR8Unorm:
+            bytes_per_pixel = 1;
+            break;
         default:
             LOG_WARNING(Render_Vulkan, "Target capture skipped format {} samples {} at {:#x}",
                         vk::to_string(info.pixel_format), info.num_samples, info.guest_address);
             continue;
         }
         const u64 bytes = u64{info.size.width} * info.size.height * bytes_per_pixel;
-        const u64 allocation_bytes = u64{info.size.width} * info.size.height *
-                                     std::max(bytes_per_pixel, info.num_bits / 8);
+        const u64 allocation_bytes =
+            u64{info.size.width} * info.size.height * std::max(bytes_per_pixel, info.num_bits / 8);
         if (!bytes || count >= 32 || allocation_bytes > 256_MB - total_bytes) {
             continue;
         }
@@ -379,6 +387,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         if (image_info.BlockDim() != cache_image.info.BlockDim() ||
             lhs_block_size != rhs_block_size) {
             // Very likely this kind of overlap is caused by allocation from a pool.
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
+        if (image_info.props.is_block == cache_image.info.props.is_block &&
+            (image_info.size.width > cache_image.info.size.width ||
+             (image_info.size.width != cache_image.info.size.width &&
+              (binding == BindingType::RenderTarget || binding == BindingType::DepthTarget ||
+               binding == BindingType::Storage)))) {
+            // Dynamic resolution scaling can change width within the same aligned pitch and height.
+            // Never reuse a narrower cached image (which clips pixels), and don't alias write
+            // targets across different widths (which breaks normalized UV sampling downstream).
             if (safe_to_delete) {
                 FreeImage(cache_image_id);
             }
@@ -643,38 +665,37 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
     }
 
-    SmallVector<ImageId, 8> image_ids;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
-                         [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
-
     ImageId image_id{};
 
-    // Check for a perfect match first
-    for (const auto& cache_id : image_ids) {
-        auto& cache_image = slot_images[cache_id];
+    // Fast path: check for a perfect match at guest_address first (O(1) single-page lookup)
+    // before scanning all pages in [guest_address, guest_address + guest_size).
+    ForEachImageWithAddress(info.guest_address, [&](ImageId cache_id, Image& cache_image) {
         if (cache_image.info.guest_address != info.guest_address) {
-            continue;
+            return;
         }
         if (cache_image.info.guest_size != info.guest_size) {
-            continue;
+            return;
         }
         if (cache_image.info.size != info.size) {
-            continue;
+            return;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
             (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
-            continue;
+            return;
         }
         if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
-            continue;
+            return;
         }
         image_id = cache_id;
-    }
+    });
 
-    // Try to resolve overlaps (if any)
+    // Try to resolve overlaps (if any) only when no exact match was found.
     int view_mip{-1};
     int view_slice{-1};
     if (!image_id) {
+        SmallVector<ImageId, 8> image_ids;
+        ForEachImageInRegion(info.guest_address, info.guest_size,
+                             [&](ImageId cache_id, Image& image) { image_ids.push_back(cache_id); });
         for (const auto& cache_id : image_ids) {
             view_mip = -1;
             view_slice = -1;
@@ -758,6 +779,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
             download_images.emplace(image_id);
+            has_download_images.store(true, std::memory_order_release);
         }
     }
     UpdateImage(image_id);
@@ -771,6 +793,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        has_download_images.store(true, std::memory_order_release);
     }
     image.usage.render_target = 1u;
     UpdateImage(image_id);
@@ -816,8 +839,8 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
         return;
     }
     ImageId stencil_id{};
-    ForEachImageInRegion(
-        depth_info.stencil_addr, depth_info.stencil_size, [&](ImageId image_id, Image& image) {
+    ForEachImageWithAddress(
+        depth_info.stencil_addr, [&](ImageId image_id, Image& image) {
             if (image.info.guest_address != depth_info.stencil_addr) {
                 return;
             }
@@ -916,6 +939,22 @@ void TextureCache::RefreshImage(Image& image) {
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth) {
+    u64 raw0{};
+    u64 raw1{};
+    static_assert(sizeof(sharp) == 16);
+    std::memcpy(&raw0, &sharp, 8);
+    std::memcpy(&raw1, reinterpret_cast<const u8*>(&sharp) + 8, 8);
+    const VAddr border_base = border_color_base.Address();
+    const u64 fast_hash =
+        (raw0 ^ (raw1 * 0x9e3779b97f4a7c15ULL) ^ (border_base << 1) ^ static_cast<u64>(is_depth));
+    auto& fast_entry = sampler_fast_cache[(fast_hash ^ (fast_hash >> 16) ^ (fast_hash >> 32)) & 255u];
+    if (fast_entry.valid && fast_entry.raw0 == raw0 && fast_entry.raw1 == raw1 &&
+        fast_entry.border_base == border_base && fast_entry.is_depth == is_depth) {
+        Sampler& sampler = slot_samplers[fast_entry.id];
+        sampler_lru_cache.Touch(sampler, gc_tick);
+        return fast_entry.handle;
+    }
+
     // Compare and plain uses of one S# need separate samplers.
     const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), is_depth);
     const auto [it, new_sampler] = samplers.try_emplace(hash);
@@ -928,7 +967,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
 
     Sampler& sampler = slot_samplers[it->second];
     sampler_lru_cache.Touch(sampler, gc_tick);
-    return sampler.Handle();
+    const vk::Sampler handle = sampler.Handle();
+    fast_entry = {raw0, raw1, border_base, is_depth, true, it->second, handle};
+    return handle;
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
@@ -1131,6 +1172,7 @@ void TextureCache::GarbageCollectSamplers() {
             return true;
         }
         --num_deletions;
+        sampler_fast_cache.fill({});
         sampler_lru_cache.Free(sampler);
         samplers.erase(sampler.hash);
         const auto sampler_id = slot_samplers.GetSlotId(sampler);

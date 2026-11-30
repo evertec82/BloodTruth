@@ -142,6 +142,9 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     if (info.props.is_block && instance.IsBlockTexelViewSupported()) {
         flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
     }
+    if (info.props.is_depth && info.num_samples > 1 && instance.IsSampleLocationsSupported()) {
+        flags |= vk::ImageCreateFlagBits::eSampleLocationsCompatibleDepthEXT;
+    }
 
     usage_flags = ImageUsageFlags(instance, info);
     format_features = FormatFeatureFlags(usage_flags);
@@ -225,10 +228,29 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
 
+    constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
+                                 vk::AccessFlagBits2::eShaderWrite |
+                                 vk::AccessFlagBits2::eMemoryWrite;
+    const bool partially_transited = !subresource_states.empty();
+
+    // Fast path 1: all subresources share last_state and already match dst_layout/dst_mask (read-only).
+    if (!partially_transited) {
+        const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
+        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
+            return;
+        }
+    }
+
     const bool needs_partial_transition =
         subres_range &&
         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);
-    const bool partially_transited = !subresource_states.empty();
+
+    // Fast path 2: repeated read-only bind of the exact same clean partial subresource range.
+    if (partially_transited && needs_partial_transition && backing->partial_clean_valid &&
+        !(dst_mask & write_flags) && backing->partial_clean_layout == dst_layout &&
+        backing->partial_clean_access == dst_mask && backing->partial_clean_range == *subres_range) {
+        return;
+    }
 
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {
@@ -247,6 +269,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
         const u32 end_layer = needs_partial_transition
                                   ? subres_range->base.layer + subres_range->extent.layers
                                   : info.resources.layers;
+        bool emitted_any = false;
         for (u32 mip = start_mip; mip < end_mip; ++mip) {
             for (u32 layer = start_layer; layer < end_layer; ++layer) {
                 // NOTE: these loops may produce a lot of small barriers.
@@ -255,11 +278,9 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                 ASSERT(subres_idx < subresource_states.size());
                 auto& state = subresource_states[subres_idx];
 
-                constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
-                                             vk::AccessFlagBits2::eShaderWrite |
-                                             vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
                 if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
+                    emitted_any = true;
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
@@ -287,15 +308,38 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
 
         if (!needs_partial_transition) {
             subresource_states.clear();
+            backing->partial_clean_valid = false;
+        } else if (emitted_any) {
+            // Check if all subresources have converged to the same state so we can collapse back.
+            const auto& first_s = subresource_states[0];
+            bool all_same = true;
+            for (size_t idx = 1; idx < subresource_states.size(); ++idx) {
+                const auto& s = subresource_states[idx];
+                if (s.layout != first_s.layout || s.access_mask != first_s.access_mask ||
+                    s.pl_stage != first_s.pl_stage) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                subresource_states.clear();
+                backing->partial_clean_valid = false;
+            } else if (!(dst_mask & write_flags)) {
+                backing->partial_clean_valid = true;
+                backing->partial_clean_range = *subres_range;
+                backing->partial_clean_layout = dst_layout;
+                backing->partial_clean_access = dst_mask;
+            } else {
+                backing->partial_clean_valid = false;
+            }
+        } else if (!(dst_mask & write_flags)) {
+            backing->partial_clean_valid = true;
+            backing->partial_clean_range = *subres_range;
+            backing->partial_clean_layout = dst_layout;
+            backing->partial_clean_access = dst_mask;
         }
     } else { // Full resource transition
-        constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
-                                     vk::AccessFlagBits2::eShaderWrite |
-                                     vk::AccessFlagBits2::eMemoryWrite;
-        const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
-        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
-            return;
-        }
+        backing->partial_clean_valid = false;
         barriers.emplace_back(vk::ImageMemoryBarrier2{
             .srcStageMask = last_state.pl_stage,
             .srcAccessMask = last_state.access_mask,

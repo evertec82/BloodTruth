@@ -70,4 +70,7 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
 bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data);
 
+const FetchShaderData* GetCachedFetchShader(const Shader::Info& info,
+                                            FetchShaderData& fallback_storage);
+
 } // namespace Shader::Gcn

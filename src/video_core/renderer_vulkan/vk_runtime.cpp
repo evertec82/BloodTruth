@@ -683,12 +683,29 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
-    MakeCurrent(handle);
-    bool has_access = resource->write_ranges.Overlaps(offset, offset + size);
-    if (check_read_access && !has_access) {
-        has_access |= resource->read_ranges.Overlaps(offset, offset + size);
+    if (resources.empty()) {
+        return false;
     }
-    return has_access;
+    BufferBarriers* target = (resource && resource->handle == handle) ? resource : nullptr;
+    if (!target) {
+        for (auto& entry : resources) {
+            if (entry.handle == handle) {
+                target = std::addressof(entry);
+                resource = target;
+                break;
+            }
+        }
+        if (!target) {
+            return false;
+        }
+    }
+    if (!target->write_ranges.Empty() && target->write_ranges.Overlaps(offset, offset + size)) {
+        return true;
+    }
+    if (check_read_access && !target->read_ranges.Empty()) {
+        return target->read_ranges.Overlaps(offset, offset + size);
+    }
+    return false;
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
@@ -714,9 +731,27 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
     if (src_access & WRITE_MASK) {
         resource->write_ranges.Add(range);
+        ++write_epoch;
     }
     if (src_access & READ_MASK) {
-        resource->read_ranges.Add(range);
+        auto& rr = resource->read_ranges;
+        if (resource->read_coalesced && !rr.Empty()) {
+            const auto& single = *rr.begin();
+            if (range.start < single.start || range.end > single.end) {
+                const u64 min_start = std::min(single.start, range.start);
+                const u64 max_end = std::max(single.end, range.end);
+                rr.Clear();
+                rr.Add({min_start, max_end});
+            }
+        } else if (rr.Size() >= 64) {
+            const u64 min_start = std::min(rr.begin()->start, range.start);
+            const u64 max_end = std::max(std::prev(rr.end())->end, range.end);
+            rr.Clear();
+            rr.Add({min_start, max_end});
+            resource->read_coalesced = true;
+        } else {
+            rr.Add(range);
+        }
     }
 
     memory_barrier.srcStageMask |= src_stage;
@@ -750,9 +785,11 @@ void Runtime::FlushBarriers() {
     for (auto& resource : resources) {
         resource.read_ranges.Clear();
         resource.write_ranges.Clear();
+        resource.read_coalesced = false;
     }
     resources.clear();
     resource = nullptr;
+    ++flush_epoch;
 }
 
 void Runtime::MakeCurrent(const VideoCore::Buffer* handle) {

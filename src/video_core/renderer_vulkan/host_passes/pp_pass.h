@@ -32,9 +32,11 @@ public:
         std::array<float, 4> overlay_uv{1, 1, 0, 0};
         u32 has_overlay = 0;
         u32 srgb_input = 0;
+        /// 0..1: edge-preserving gradient debanding strength (reduces 8-bit banding in skies/darks).
+        float deband = 0.0f;
     };
 
-    static_assert(sizeof(Settings) == 56); // Matches the fragment shader push constants.
+    static_assert(sizeof(Settings) == 60); // Matches the fragment shader push constants.
 
     void Create(const Instance& instance, Semaphore* master_semaphore,
                 vk::Format surface_format);

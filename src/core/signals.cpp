@@ -123,6 +123,10 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     case MS_VC_EXCEPTION:
         LOG_DEBUG(Debug, "Pass MS_VC_EXCEPTION at {} to handler", address);
         return EXCEPTION_EXECUTE_HANDLER;
+    case 0xe06d7363:
+        // Standard MSVC C++ exception (throw/catch): let the normal C++ EH handler process it
+        // without logging critical faults or triggering Emulator::Shutdown().
+        return EXCEPTION_CONTINUE_SEARCH;
     default:
         break;
     }

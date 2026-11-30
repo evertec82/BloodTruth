@@ -76,6 +76,14 @@ public:
 
     void FlushBarriers();
 
+    [[nodiscard]] u64 FlushEpoch() const noexcept {
+        return flush_epoch;
+    }
+
+    [[nodiscard]] u64 WriteEpoch() const noexcept {
+        return write_epoch;
+    }
+
 private:
     void MakeCurrent(const VideoCore::Buffer* handle);
 
@@ -89,11 +97,14 @@ private:
         using AccessList = IntervalList<Interval>;
         AccessList read_ranges;
         AccessList write_ranges;
+        bool read_coalesced{};
     };
     BufferBarriers* resource{};
     std::vector<BufferBarriers> resources;
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
+    u64 flush_epoch{1};
+    u64 write_epoch{1};
 };
 
 } // namespace Vulkan

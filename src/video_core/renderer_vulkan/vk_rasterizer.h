@@ -152,12 +152,45 @@ private:
     struct ImageBinding {
         VideoCore::ImageId image_id;
         VideoCore::TextureCache::ImageDesc desc;
+        vk::ImageView cached_vk_view{};
+        VideoCore::SubresourceRange cached_range{};
+        u32 cache_slot{UINT32_MAX};
     };
-    std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
+    static constexpr u32 MAX_IMAGE_BINDINGS = 1024;
+    std::array<ImageBinding, MAX_IMAGE_BINDINGS> image_bindings;
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     ImageBinding db_desc;
 
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
+    struct CbDescCache {
+        std::array<u32, sizeof(AmdGpu::ColorBuffer) / sizeof(u32)> raw{};
+        u32 hint{};
+        bool valid{};
+        VideoCore::ImageId image_id{};
+        u64 image_uid{};
+        VideoCore::TextureCache::ImageDesc desc{};
+    };
+    static constexpr u32 RT_DESC_CACHE_SIZE = 16;
+    std::array<std::array<CbDescCache, RT_DESC_CACHE_SIZE>, AmdGpu::NUM_COLOR_BUFFERS>
+        cb_desc_cache{};
+    std::array<u32, AmdGpu::NUM_COLOR_BUFFERS> cb_desc_cache_next{};
+    std::array<u32, AmdGpu::NUM_COLOR_BUFFERS> cb_desc_cache_last{};
+
+    struct DbDescCache {
+        std::array<u32, sizeof(AmdGpu::DepthBuffer) / sizeof(u32)> db_raw{};
+        u32 view_raw{};
+        u32 ctl_raw{};
+        VAddr htile_addr{};
+        u32 hint{};
+        bool valid{};
+        VideoCore::ImageId image_id{};
+        u64 image_uid{};
+        VideoCore::TextureCache::ImageDesc desc{};
+    };
+    std::array<DbDescCache, RT_DESC_CACHE_SIZE> db_desc_cache{};
+    u32 db_desc_cache_next{};
+    u32 db_desc_cache_last{};
+
+    boost::container::static_vector<vk::DescriptorImageInfo, MAX_IMAGE_BINDINGS> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
 
     struct BoundBuffer {
@@ -175,6 +208,10 @@ private:
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    u64 dma_last_flush_epoch{};
+    u64 dma_last_write_epoch{};
+    u64 dma_last_buf_epoch{};
+    bool dma_last_is_compute{};
 };
 
 } // namespace Vulkan

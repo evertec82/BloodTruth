@@ -40,9 +40,46 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
     return code;
 }
 
+namespace {
+struct FetchCacheEntry {
+    const u32* code{};
+    u32 num_dwords{};
+    std::array<u32, 64> words{};
+    FetchShaderData data{};
+};
+thread_local std::array<FetchCacheEntry, 1024> g_fetch_cache{};
+} // namespace
+
+const FetchShaderData* GetCachedFetchShader(const Shader::Info& info,
+                                            FetchShaderData& fallback_storage) {
+    if (!info.has_fetch_shader) {
+        return nullptr;
+    }
+    const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    const size_t slot = (reinterpret_cast<uintptr_t>(code) >> 4) & 1023u;
+    const auto& entry = g_fetch_cache[slot];
+    if (entry.code == code && entry.num_dwords > 0 && entry.num_dwords <= entry.words.size() &&
+        std::memcmp(code, entry.words.data(), entry.num_dwords * sizeof(u32)) == 0) {
+        return &entry.data;
+    }
+    if (!ParseFetchShader(info, fallback_storage)) {
+        return nullptr;
+    }
+    return &fallback_storage;
+}
+
 bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data) {
     if (!info.has_fetch_shader) {
         return false;
+    }
+
+    const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    const size_t slot = (reinterpret_cast<uintptr_t>(code) >> 4) & 1023u;
+    auto& entry = g_fetch_cache[slot];
+    if (entry.code == code && entry.num_dwords > 0 && entry.num_dwords <= entry.words.size() &&
+        std::memcmp(code, entry.words.data(), entry.num_dwords * sizeof(u32)) == 0) {
+        out_fetch_data = entry.data;
+        return true;
     }
 
     out_fetch_data.attributes.clear();
@@ -53,7 +90,6 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
     };
     std::array<VsharpLoad, 104> loads{};
 
-    const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
     const u32* ptr = code;
     while (true) {
         const u32 word0 = *(ptr++);
@@ -131,7 +167,14 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
         }
     }
 
-    out_fetch_data.size = (ptr - code) * sizeof(u32);
+    const u32 num_dwords = static_cast<u32>(ptr - code);
+    out_fetch_data.size = num_dwords * sizeof(u32);
+    if (num_dwords > 0 && num_dwords <= entry.words.size()) {
+        entry.code = code;
+        entry.num_dwords = num_dwords;
+        std::memcpy(entry.words.data(), code, num_dwords * sizeof(u32));
+        entry.data = out_fetch_data;
+    }
     return true;
 }
 

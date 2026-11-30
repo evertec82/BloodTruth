@@ -308,6 +308,7 @@ public:
         bool is_integer = false;
         bool is_storage = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        u16 dynamic_table_size{};
     };
 
     enum class PointerType : u32 {

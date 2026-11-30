@@ -17,6 +17,7 @@
 #include "core/vr/headset_fov_cache.h"
 #include "core/vr/vr_host_link.h"
 #include "core/vr/vr_runtime.h"
+#include "input/scripted_input.h"
 #ifdef ENABLE_OPENXR_HOST
 #include "core/vr/openxr_host.h"
 #endif
@@ -252,6 +253,9 @@ void Runtime::Configure(bool psvr_supported, bool psvr_required) {
              "ipd {:.1f} mm, demo motion {}",
              config.headset_connected ? "connected" : "not connected", psvr_supported,
              psvr_required, config.refresh_rate, config.ipd * 1000.0f, config.demo_motion);
+    if (const char* script = std::getenv("SHADPS4_INPUT_SCRIPT"); script && script[0]) {
+        Input::StartScriptedInput(script);
+    }
 }
 
 Vec3 Runtime::PositionToTracker(const Vec3& host) const {

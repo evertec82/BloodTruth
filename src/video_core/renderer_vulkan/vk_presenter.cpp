@@ -990,6 +990,50 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
             overlay_views[eye] = *image.FindView(overlay_descs[eye].view_info).image_view;
         }
     }
+    // Dynamic resolution scaling (e.g. Blood & Truth) shrinks the active T# dimensions inside a
+    // fixed-size backing color target while keeping the projection UV normalized to the active
+    // sub-rect. Scale source_uv so only the active sub-rect is sampled and keep overlay_uv aligned.
+    std::array<std::array<float, 4>, 2> eye_source_uv;
+    std::array<std::array<float, 4>, 2> eye_overlay_uv = overlay_uv;
+    for (u32 eye = 0; eye < 2; ++eye) {
+        auto uv = Core::Vr::EyeSourceUv(packed_stereo, eye);
+        const auto& img_size = texture_cache.GetImage(image_ids[eye]).info.size;
+        const u32 active_w = eye_textures[eye].width + 1;
+        const u32 active_h = eye_textures[eye].height + 1;
+        const float drs_x =
+            (img_size.width > 0 && active_w > 0 && active_w < img_size.width)
+                ? static_cast<float>(active_w) / static_cast<float>(img_size.width)
+                : 1.0f;
+        const float drs_y =
+            (img_size.height > 0 && active_h > 0 && active_h < img_size.height)
+                ? static_cast<float>(active_h) / static_cast<float>(img_size.height)
+                : 1.0f;
+        uv[0] *= drs_x;
+        uv[1] *= drs_y;
+        uv[2] *= drs_x;
+        uv[3] *= drs_y;
+        eye_source_uv[eye] = uv;
+        if (overlay_textures) {
+            eye_overlay_uv[eye][0] /= drs_x;
+            eye_overlay_uv[eye][1] /= drs_y;
+            const auto& ov_img_size = texture_cache.GetImage(overlay_ids[eye]).info.size;
+            const u32 ov_w = (*overlay_textures)[eye].width + 1;
+            const u32 ov_h = (*overlay_textures)[eye].height + 1;
+            if (ov_img_size.width > 0 && ov_w > 0 && ov_w < ov_img_size.width) {
+                const float ov_drs_x =
+                    static_cast<float>(ov_w) / static_cast<float>(ov_img_size.width);
+                eye_overlay_uv[eye][0] *= ov_drs_x;
+                eye_overlay_uv[eye][2] *= ov_drs_x;
+            }
+            if (ov_img_size.height > 0 && ov_h > 0 && ov_h < ov_img_size.height) {
+                const float ov_drs_y =
+                    static_cast<float>(ov_h) / static_cast<float>(ov_img_size.height);
+                eye_overlay_uv[eye][1] *= ov_drs_y;
+                eye_overlay_uv[eye][3] *= ov_drs_y;
+            }
+        }
+    }
+
     // Left eye on the left half, right eye on the right half.
     const auto regions_for = [&](const Frame& target) {
         const u32 half_width = target.width / 2;
@@ -998,12 +1042,12 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
             regions[eye] = {
                 .input = eye_views[eye],
                 .overlay = overlay_views[eye],
-                .overlay_uv = overlay_uv[eye],
+                .overlay_uv = eye_overlay_uv[eye],
                 .area{
                     .offset{.x = static_cast<s32>(eye * half_width), .y = 0},
                     .extent{.width = half_width, .height = target.height},
                 },
-                .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                .source_uv = eye_source_uv[eye],
             };
         }
         return regions;
@@ -1016,9 +1060,15 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
         return value != nullptr ? std::clamp(static_cast<float>(std::atof(value)), 0.0f, 1.0f)
                                 : 0.0f;
     }();
+    static const float deband = [] {
+        const char* value = std::getenv("SHADPS4_VR_DEBAND");
+        return value != nullptr ? std::clamp(static_cast<float>(std::atof(value)), 0.0f, 1.0f)
+                                : 1.0f;
+    }();
     auto hmd_settings = pp_settings;
     hmd_settings.srgb_input = false;
     hmd_settings.sharpen = sharpen;
+    hmd_settings.deband = deband;
     if (frame != nullptr) {
         const auto bounds = Core::Vr::SpectatorContentRect(frame->width, frame->height,
                                                         desktop_aspect, crop);
@@ -1031,8 +1081,8 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                 const auto& region = layout[eye];
                 return HostPasses::PostProcessingPass::Region{
                     .input = eye_views[eye],
-                .overlay = overlay_views[eye],
-                .overlay_uv = overlay_uv[eye],
+                    .overlay = overlay_views[eye],
+                    .overlay_uv = eye_overlay_uv[eye],
                     .area{
                         .offset{.x = content.offset.x + static_cast<s32>(region.x),
                                 .y = content.offset.y},
@@ -1044,7 +1094,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                     .y = clip.offset.y},
                             .extent{.width = region.clip_width, .height = clip.extent.height},
                         },
-                    .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                    .source_uv = eye_source_uv[eye],
                 };
             };
             const std::array regions{region_for(0), region_for(1)};
@@ -1054,11 +1104,10 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
             const std::array regions{
                 HostPasses::PostProcessingPass::Region{.input = eye_views[0],
                                                        .overlay = overlay_views[0],
-                                                       .overlay_uv = overlay_uv[0],
+                                                       .overlay_uv = eye_overlay_uv[0],
                                                        .area = content,
                                                        .clip = clip,
-                                                       .source_uv =
-                                                           Core::Vr::EyeSourceUv(packed_stereo, 0)},
+                                                       .source_uv = eye_source_uv[0]},
             };
             pp_pass.Render(cmdbuf, regions, *frame, hmd_settings);
         } else {

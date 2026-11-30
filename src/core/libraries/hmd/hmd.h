@@ -330,7 +330,8 @@ s32 PS4_SYSV_ABI Func_FC193BD653F2AF2E();
 s32 PS4_SYSV_ABI Func_FF2E0E53015FE231();
 
 /// Called by the video output once per display refresh; the headset reprojects at that rate.
-void OnVblank();
+void OnVblank(bool defer_end = false);
+void OnTick();
 
 void RegisterDistortion(Core::Loader::SymbolsResolver* sym);
 void RegisterReprojection(Core::Loader::SymbolsResolver* sym);

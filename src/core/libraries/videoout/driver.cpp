@@ -566,14 +566,22 @@ public:
         if (display.sequence == 0 || now - display.time > Silence * period) {
             if (following) {
                 following = false;
-                look = 0;
+                last_refresh = Clock::time_point{};
                 LOG_INFO(Lib_VideoOut, "The host's display is silent: the headset refreshes by "
                                        "the clock again");
             }
-            if (++look < looks_per_refresh * halves / 2) {
+            const auto target_period = period * halves / 2;
+            if (last_refresh == Clock::time_point{}) {
+                last_refresh = now;
+                return true;
+            }
+            if (now - last_refresh < target_period) {
                 return false;
             }
-            look = 0;
+            last_refresh += target_period;
+            if (now - last_refresh > target_period) {
+                last_refresh = now;
+            }
             return true;
         }
         const auto display_period =
@@ -752,8 +760,18 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         FRAME_END;
     };
 
-    // How many refreshes of the display two of the headset's last.
-    u32 pace = 2;
+    // How many half-refreshes of the display each headset VBlank lasts:
+    // 1 = 2x display rate (lets 60->120 Hz reprojection titles like Blood & Truth deliver full
+    //     1:1 native headset FPS — 72/90/120 FPS — instead of being halved to 36/45/60 FPS);
+    // 2 = 1x display rate (legacy half-rate cap for 60->120 Hz titles).
+    u32 pace = 1;
+    if (const char* halves_env = std::getenv("SHADPS4_VR_VBLANK_HALVES");
+        halves_env != nullptr && halves_env[0] != '\0') {
+        const int v = std::atoi(halves_env);
+        if (v >= 1 && v <= 4) {
+            pace = static_cast<u32>(v);
+        }
+    }
 
     while (!token.stop_requested()) {
         if (precise_pacing && early_flips) {
@@ -773,6 +791,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         if (early_flips) {
+            Libraries::Hmd::OnTick();
             if (const auto request = receive_finished_hmd_frame()) {
                 flip_hmd_frame(request);
             }
@@ -830,7 +849,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         // The headset reprojects once per refresh.
-        Libraries::Hmd::OnVblank();
+        Libraries::Hmd::OnVblank(early_flips);
 
         timer.End();
     }

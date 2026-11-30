@@ -201,9 +201,26 @@ public:
         return provoking_vertex;
     }
 
+    /// Returns true when VK_EXT_sample_locations is supported for the given sample count.
+    bool IsSampleLocationsSupported(
+        vk::SampleCountFlagBits samples = vk::SampleCountFlagBits::e4) const {
+        return sample_locations &&
+               bool(sample_locations_props.sampleLocationSampleCounts & samples) &&
+               sample_locations_props.maxSampleLocationGridSize.width >= 1 &&
+               sample_locations_props.maxSampleLocationGridSize.height >= 1;
+    }
+
+    const vk::PhysicalDeviceSampleLocationsPropertiesEXT& GetSampleLocationsProperties() const {
+        return sample_locations_props;
+    }
+
     /// Returns true when VK_AMD_shader_image_load_store_lod is supported.
     bool IsImageLoadStoreLodSupported() const {
         return image_load_store_lod;
+    }
+
+    bool IsNonUniformSampledImageIndexingSupported() const {
+        return vk12_features.shaderSampledImageArrayNonUniformIndexing;
     }
 
     /// Returns true when VK_AMD_gcn_shader is supported.
@@ -500,6 +517,7 @@ private:
     vk::PhysicalDeviceVulkan12Properties vk12_props;
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::PhysicalDevicePushDescriptorPropertiesKHR push_descriptor_props;
+    vk::PhysicalDeviceSampleLocationsPropertiesEXT sample_locations_props;
     vk::PhysicalDeviceFeatures features;
     vk::PhysicalDeviceVulkan12Features vk12_features;
     vk::PhysicalDeviceVulkan13Features vk13_features;
@@ -533,6 +551,7 @@ private:
     bool vertex_input_dynamic_state{};
     bool list_restart{};
     bool provoking_vertex{};
+    bool sample_locations{};
     bool shader_stencil_export{};
     bool image_load_store_lod{};
     bool amd_gcn_shader{};

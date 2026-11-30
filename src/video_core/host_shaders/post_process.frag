@@ -21,6 +21,7 @@ layout (push_constant) uniform settings {
     vec4 overlay_uv;
     bool has_overlay;
     bool srgb_input;
+    float deband;
 } pp;
 
 const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
@@ -30,6 +31,55 @@ vec3 gamma(vec3 rgb) {
         d * rgb / pp.gamma,
         lessThan(rgb, vec3(cutoff))
     );
+}
+
+// Interleaved gradient noise for blue-noise-like per-pixel sampling and dithering.
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 sample_eye_srgb(vec2 at) {
+    vec2 half_texel = 0.5 / vec2(textureSize(texSampler[0], 0));
+    at = clamp(at, pp.source_uv.zw + half_texel,
+               pp.source_uv.zw + pp.source_uv.xy - half_texel);
+    vec3 rgb = textureLod(texSampler[0], at, 0.0).rgb;
+    if (pp.srgb_input && !pp.hdr) {
+        rgb = mix(pow(max(rgb + b, 0.0) / a, vec3(2.4)), rgb / d,
+                  lessThan(rgb, vec3(d * cutoff)));
+    }
+    return gamma(rgb);
+}
+
+vec3 deband_eye_srgb(vec2 source, vec3 center) {
+    vec2 texel = 1.0 / vec2(textureSize(texSampler[0], 0));
+    float h1 = ign(gl_FragCoord.xy);
+    float h2 = ign(gl_FragCoord.xy + vec2(17.0, 31.0));
+    float ang = h1 * 6.2831853;
+    float dist = (0.25 + 0.75 * h2) * 16.0 * pp.deband;
+    vec2 o1 = vec2(cos(ang), sin(ang)) * dist * texel;
+    vec2 o2 = vec2(-o1.y, o1.x);
+
+    vec3 s0 = sample_eye_srgb(source + o1);
+    vec3 s1 = sample_eye_srgb(source - o1);
+    vec3 s2 = sample_eye_srgb(source + o2);
+    vec3 s3 = sample_eye_srgb(source - o2);
+
+    vec3 avg = 0.25 * (s0 + s1 + s2 + s3);
+    vec3 max_diff = max(max(abs(s0 - center), abs(s1 - center)),
+                        max(abs(s2 - center), abs(s3 - center)));
+    vec3 avg_diff = abs(avg - center);
+
+    float thresh = (6.0 / 255.0) * pp.deband;
+    float md = max(max(max_diff.r, max_diff.g), max_diff.b);
+    float ad = max(max(avg_diff.r, avg_diff.g), avg_diff.b);
+    float w = smoothstep(thresh, thresh * 0.25, md) *
+              smoothstep(thresh * 0.75, 0.0, ad);
+    vec3 out_rgb = mix(center, avg, w);
+
+    // Subtle triangular-PDF dither to prevent downstream encoder/8-bit re-banding.
+    float dither_amp = pp.linear_out ? (0.20 / 255.0) : (0.50 / 255.0);
+    out_rgb += (h1 + h2 - 1.0) * dither_amp * pp.deband;
+    return clamp(out_rgb, 0.0, 1.0);
 }
 
 // Compose in the source color space before gamma conversion, including sharpening taps.
@@ -62,6 +112,25 @@ void main() {
     vec2 source = uv * pp.source_uv.xy + pp.source_uv.zw;
     vec4 color_linear = composed(source);
     vec3 here = pp.hdr ? color_linear.rgb : gamma(color_linear.rgb);
+    if (pp.deband > 0.0 && !pp.hdr) {
+        vec3 eye_srgb = sample_eye_srgb(source);
+        vec3 debanded = deband_eye_srgb(source, eye_srgb);
+        if (pp.has_overlay) {
+            vec2 overlay_at = source * pp.overlay_uv.xy + pp.overlay_uv.zw;
+            if (all(greaterThanEqual(overlay_at, vec2(0.0))) &&
+                all(lessThanEqual(overlay_at, vec2(1.0)))) {
+                vec4 over = textureLod(texSampler[1], overlay_at, 0.0);
+                // Preserve crisp UI overlay alpha over the debanded eye background.
+                vec3 deband_lin = mix(pow((debanded + 0.055) / 1.055, vec3(2.4)), debanded / 12.92,
+                                      lessThanEqual(debanded, vec3(0.04045)));
+                here = gamma(over.rgb + deband_lin * (1.0 - clamp(over.a, 0.0, 1.0)));
+            } else {
+                here = debanded;
+            }
+        } else {
+            here = debanded;
+        }
+    }
     if (pp.sharpen > 0.0) {
         // Contrast adaptive sharpening: a pixel is pushed away from the four next to it, the
         // more the less they differ already, and never beyond black or white.

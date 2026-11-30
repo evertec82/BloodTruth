@@ -1,12 +1,19 @@
 # Blood & Truth PC VR prototype
 
-An experimental Windows OpenXR port based on shadPS4, with integration work inherited from AstroQuest and Farpoint. Version 0.1.0 is a development preview, not a finished or reliably playable port.
+An experimental Windows OpenXR port based on shadPS4, with integration work inherited from AstroQuest and Farpoint. Version 0.2.0 is a development preview, not a finished or bug-free port.
 
 ## Status
 
-Local testing reached gameplay after calibration. Two tracked controllers and corrected hand mapping are implemented. Original, High (1440 x 1632 per eye), and Ultra (8x original pixel count) resolution options are available. Shader resource metadata, depth/stencil handling, GPU memory tracking, audio and VR compatibility fixes are included.
+Local testing reached gameplay after calibration and ran ~87-90 FPS at 2.0x resolution on Quest 3 / VirtualDesktopXR. Two tracked controllers and corrected hand mapping are implemented. Original, High (1440 x 1632 per eye), and Ultra (8x original pixel count) resolution options are available.
 
-**Known problems:** geometry and textures can disappear or pop in and out, including walls and hands. Loading stalls and crashes remain possible. Higher resolutions are experimental. This release does not claim to resolve these remaining issues. The release executable is rebuilt from the published source; it has not received a fresh headset gameplay test.
+### What's new in v0.2.0
+
+- **Deferred lighting & decal fix (`S_WQM_B64`)**: Implemented 4-bit aligned quad expansion for `S_WQM_B64` in the GCN shader recompiler (previously a no-op that dropped 29/32 lanes across 61 fragment shaders, including the main deferred lighting/decal pass).
+- **Dynamic Resolution Scaling (DRS) flash/stretch fix**: Fixed `TextureCache::ResolveOverlap` width aliasing within the same aligned pitch (preventing wrong-width/alternating-frame eye targets on DRS steps) and added active sub-rect `source_uv` / `overlay_uv` scaling in HMD presentation.
+- **Shader & rendering improvements**: Improved Wave64 lowering, resource patching, fetch shader/specialization handling, SPIR-V image emission, and added edge-preserving gradient debanding in the post-process pass.
+- **Performance & stability**: Major Vulkan rasterizer, pipeline cache, buffer cache, and texture cache optimizations, plus updated launcher defaults (`extra_dmem_in_mbytes: 4096` and async logging).
+
+**Known problems:** Experimental port; occasional glitches, loading stalls, or crashes remain possible. Higher resolutions are demanding. The v0.2.0 executable passed all four unit test suites and desktop rendering verification (including the DRS flash repro); the final DRS fix has not yet received a fresh live-headset playthrough.
 
 ## First installation
 

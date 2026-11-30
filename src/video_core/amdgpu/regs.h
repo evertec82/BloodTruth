@@ -148,7 +148,14 @@ union Regs {
         StreamOutBufferConfig vgt_strmout_buffer_config;
         INSERT_PADDING_WORDS(17);
         AaConfig aa_config;
-        INSERT_PADDING_WORDS(31);
+        INSERT_PADDING_WORDS(5);
+        u32 aa_sample_locs_pixel_x0y0[4];
+        u32 aa_sample_locs_pixel_x1y0[4];
+        u32 aa_sample_locs_pixel_x0y1[4];
+        u32 aa_sample_locs_pixel_x1y1[4];
+        u32 aa_mask_x0y0_x1y0;
+        u32 aa_mask_x0y1_x1y1;
+        INSERT_PADDING_WORDS(8);
         ColorBuffer color_buffers[NUM_COLOR_BUFFERS];
         INSERT_PADDING_WORDS(7343);
         StreamOutControl cp_strmout_cntl;

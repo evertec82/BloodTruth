@@ -123,11 +123,13 @@ GraphicsPipeline::GraphicsPipeline(
 
     if (!preloading) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+        const bool sample_shading =
+            fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena;
         sdata.multisampling = {
             .rasterizationSamples = LiverpoolToVK::NumSamples(
                 key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
-            .sampleShadingEnable =
-                fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+            .sampleShadingEnable = sample_shading,
+            .minSampleShading = sample_shading ? 1.0f : 0.0f,
         };
     }
 
@@ -162,6 +164,13 @@ GraphicsPipeline::GraphicsPipeline(
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    }
+
+    const bool use_sample_locations =
+        sdata.multisampling.rasterizationSamples != vk::SampleCountFlagBits::e1 &&
+        instance.IsSampleLocationsSupported(sdata.multisampling.rasterizationSamples);
+    if (use_sample_locations) {
+        dynamic_states.push_back(vk::DynamicState::eSampleLocationsEXT);
     }
 
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
@@ -397,6 +406,21 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
+    const auto& sl_props = instance.GetSampleLocationsProperties();
+    const u32 sl_grid_w = std::min(sl_props.maxSampleLocationGridSize.width, 2u);
+    const u32 sl_grid_h = std::min(sl_props.maxSampleLocationGridSize.height, 2u);
+    const vk::PipelineSampleLocationsStateCreateInfoEXT sample_locations_state = {
+        .sampleLocationsEnable = VK_TRUE,
+        .sampleLocationsInfo = {
+            .sampleLocationsPerPixel = sdata.multisampling.rasterizationSamples,
+            .sampleLocationGridSize = {sl_grid_w, sl_grid_h},
+        },
+    };
+    vk::PipelineMultisampleStateCreateInfo multisampling_ci = sdata.multisampling;
+    if (use_sample_locations) {
+        multisampling_ci.pNext = &sample_locations_state;
+    }
+
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
@@ -406,7 +430,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pTessellationState = &tessellation_state,
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
-        .pMultisampleState = &sdata.multisampling,
+        .pMultisampleState = &multisampling_ci,
         .pDepthStencilState =
             !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
         .pColorBlendState = &color_blending,

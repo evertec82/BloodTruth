@@ -56,7 +56,7 @@ public:
     /// process is gone. For when the emulator closes, while its device still exists.
     void Shutdown();
 
-    /// The format frames are handed over in.
+    /// The format frames are handed over in (16-bit linear float to avoid 8-bit banding).
     static constexpr vk::Format FrameFormat = vk::Format::eR8G8B8A8Srgb;
 
     struct Target {

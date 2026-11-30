@@ -16,6 +16,7 @@ static constexpr u32 NUM_IMAGES = 64;
 static constexpr u32 NUM_BUFFERS = 56;
 static constexpr u32 NUM_SAMPLERS = 16;
 static constexpr u32 NUM_FMASKS = 8;
+static constexpr u32 MAX_DYNAMIC_IMAGE_TABLE_SIZE = 32;
 
 using SharpLocation = u16;
 
@@ -122,6 +123,11 @@ enum class MipStorageFallbackMode : u16 {
 
 struct ImageResource {
     SharpFetch<AmdGpu::Image> sharp_fetch{};
+    SharpFetch<AmdGpu::Buffer> dynamic_table_fetch{};
+    u16 dynamic_table_size{};
+    u16 dynamic_table_stride{};
+    u16 dynamic_table_field_offset{};
+    bool dynamic_table_indirect_ptr{};
     bool is_depth{};
     bool is_atomic{};
     bool is_array{};
@@ -131,7 +137,25 @@ struct ImageResource {
     MipStorageFallbackMode mip_fallback_mode{};
     SharpFetchPostOp post_op{};
 
+    constexpr bool IsDynamicTable() const noexcept {
+        return dynamic_table_size > 0;
+    }
+
+    constexpr AmdGpu::Buffer GetDynamicTable(const auto& info) const noexcept {
+        AmdGpu::Buffer buffer{};
+        if (!dynamic_table_fetch.Fetch(info.flattened_ud_buf.data(), &buffer)) {
+            return AmdGpu::Buffer::Null();
+        }
+        if (!buffer.Valid()) {
+            return AmdGpu::Buffer::Null();
+        }
+        return buffer;
+    }
+
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
+        if (IsDynamicTable()) {
+            return AmdGpu::Image::Null(is_depth);
+        }
         AmdGpu::Image image{};
         if (!Fetch(info.flattened_ud_buf.data(), &image)) {
             return AmdGpu::Image::Null(is_depth);
@@ -166,10 +190,14 @@ struct ImageResource {
     }
 
     u32 NumBindings(const auto& info) const {
+        if (IsDynamicTable()) {
+            return dynamic_table_size;
+        }
+        if (mip_fallback_mode != MipStorageFallbackMode::DynamicIndex) {
+            return 1;
+        }
         const AmdGpu::Image tsharp = GetSharp(info);
-        return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex)
-                   ? (tsharp.last_level - tsharp.base_level + 1)
-                   : 1;
+        return tsharp.last_level - tsharp.base_level + 1;
     }
 };
 using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;

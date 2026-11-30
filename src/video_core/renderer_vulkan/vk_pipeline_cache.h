@@ -4,6 +4,12 @@
 #pragma once
 
 #include <variant>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
@@ -49,6 +55,7 @@ struct Program {
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
     ModuleList modules{};
+    size_t last_matched_idx{};
 };
 
 struct DrawIndirectParams {
@@ -69,7 +76,8 @@ public:
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
 
-    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
+    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {},
+                                                bool allow_async = false);
 
     const ComputePipeline* GetComputePipeline();
 
@@ -116,14 +124,50 @@ private:
     Shader::Pools pools;
     DrawIndirectParams draw_indirect_params{};
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
+    struct ProgramFastEntry {
+        size_t hash{};
+        Program* program{};
+    };
+    std::array<ProgramFastEntry, 256> program_fast_cache{};
+    struct GraphicsPipelineSlot {
+        std::unique_ptr<GraphicsPipeline> pipeline;
+        std::atomic<const GraphicsPipeline*> ready{nullptr};
+    };
+    struct AsyncGraphicsJob {
+        GraphicsPipelineSlot* slot{};
+        GraphicsPipelineKey key{};
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+        Shader::Gcn::FetchShaderData fetch_shader{};
+        bool has_fetch_shader{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        GraphicsPipeline::SerializationSupport sdata{};
+    };
+    void AsyncWorkerLoop();
+    void SaveDriverPipelineCache();
+
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
-    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipelineSlot>> graphics_pipelines;
+    std::mutex async_mutex;
+    std::condition_variable async_cv;
+    std::deque<AsyncGraphicsJob> async_jobs;
+    std::vector<std::thread> async_workers;
+    bool async_stop{false};
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
     Shader::Gcn::FetchShaderData* fetch_shader{};
     GraphicsPipelineKey graphics_key{};
+    GraphicsPipelineKey last_graphics_key{};
+    const GraphicsPipeline* last_graphics_pipeline{};
+    struct GraphicsPipelineFastEntry {
+        GraphicsPipelineKey key{};
+        const GraphicsPipeline* pipeline{};
+    };
+    std::array<GraphicsPipelineFastEntry, 64> graphics_pipeline_fast_cache{};
     ComputePipelineKey compute_key{};
+    ComputePipelineKey last_compute_key{};
+    const ComputePipeline* last_compute_pipeline{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
 
     // Only if Config::collectShadersForDebug()

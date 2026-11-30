@@ -246,6 +246,124 @@ struct StageSpecialization {
         return true;
     }
 
+    bool Matches(const Info& info_, const RuntimeInfo& rt_info, Backend::Bindings start_) const {
+        if (!info || runtime_info != rt_info) {
+            return false;
+        }
+        if (buffers.size() != info_.buffers.size() || images.size() != info_.images.size() ||
+            samplers.size() != info_.samplers.size() || fmasks.size() != info_.fmasks.size()) {
+            return false;
+        }
+        if (info_.sw_stage == SwStage::Vertex && info_.has_fetch_shader) {
+            Gcn::FetchShaderData fallback_fetch{};
+            const auto* live_fetch = Gcn::GetCachedFetchShader(info_, fallback_fetch);
+            if (!live_fetch || *live_fetch != fetch_shader_data ||
+                live_fetch->attributes.size() != vs_attribs.size()) {
+                return false;
+            }
+            for (u32 i = 0; i < live_fetch->attributes.size(); ++i) {
+                const auto& desc = live_fetch->attributes[i];
+                const auto sharp = desc.GetSharp(info_);
+                VsAttribSpecialization live_spec{};
+                if (sharp) {
+                    using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+                    if (const auto step_rate = desc.GetStepRate();
+                        step_rate != InstanceIdType::None) {
+                        live_spec.divisor = step_rate == InstanceIdType::OverStepRate0
+                                                ? rt_info.sw.vs.step_rate_0
+                                                : (step_rate == InstanceIdType::OverStepRate1
+                                                       ? rt_info.sw.vs.step_rate_1
+                                                       : 1);
+                    }
+                    live_spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
+                    live_spec.dst_select = sharp.DstSelect();
+                }
+                if (vs_attribs[i] != live_spec) {
+                    return false;
+                }
+            }
+        } else if (!vs_attribs.empty() || !fetch_shader_data.Empty()) {
+            return false;
+        }
+
+        for (u32 i = 0; i < info_.fmasks.size(); ++i) {
+            const auto sharp = info_.fmasks[i].GetSharp(info_);
+            FMaskSpecialization live_spec{};
+            if (sharp) {
+                live_spec.width = sharp.width;
+                live_spec.height = sharp.height;
+            }
+            if (fmasks[i] != live_spec) {
+                return false;
+            }
+        }
+
+        if (buffers.empty() && images.empty() && samplers.empty()) {
+            return true;
+        }
+        if (start != start_) {
+            return false;
+        }
+
+        for (u32 i = 0; i < info_.buffers.size(); ++i) {
+            const auto& desc = info_.buffers[i];
+            const auto sharp = desc.GetSharp(info_);
+            if (!sharp) {
+                continue;
+            }
+            BufferSpecialization live_spec{};
+            live_spec.stride = sharp.GetStride();
+            live_spec.is_formatted = desc.is_formatted;
+            live_spec.swizzle_enable = sharp.swizzle_enable;
+            if (live_spec.is_formatted) {
+                live_spec.data_format = static_cast<u32>(sharp.GetDataFmt());
+                live_spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
+                live_spec.dst_select = sharp.DstSelect();
+                live_spec.num_conversion = sharp.GetNumberConversion();
+            }
+            if (live_spec.swizzle_enable) {
+                live_spec.index_stride = sharp.index_stride;
+                live_spec.element_size = sharp.element_size;
+            }
+            if (buffers[i] != live_spec) {
+                return false;
+            }
+        }
+        for (u32 i = 0; i < info_.images.size(); ++i) {
+            const auto& desc = info_.images[i];
+            const auto sharp = desc.GetSharp(info_);
+            if (!sharp) {
+                continue;
+            }
+            ImageSpecialization live_spec{};
+            live_spec.type = sharp.GetViewType(desc.is_array);
+            live_spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+            live_spec.is_storage = desc.is_written;
+            if (live_spec.is_storage) {
+                live_spec.dst_select = sharp.DstSelect();
+            } else {
+                live_spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
+            }
+            live_spec.num_conversion = sharp.GetNumberConversion();
+            live_spec.num_bindings = desc.NumBindings(info_);
+            if (images[i] != live_spec) {
+                return false;
+            }
+        }
+        for (u32 i = 0; i < info_.samplers.size(); ++i) {
+            const auto sharp = info_.samplers[i].GetSharp(info_);
+            SamplerSpecialization live_spec{};
+            if (sharp) {
+                live_spec.force_unnormalized = sharp.force_unnormalized;
+                live_spec.force_degamma = sharp.force_degamma;
+            }
+            if (samplers[i] != live_spec) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
 };

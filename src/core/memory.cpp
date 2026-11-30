@@ -146,9 +146,18 @@ void MemoryManager::SetPrtArea(u32 id, VAddr address, u64 size) {
 
 void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
     const auto& backing_pages = impl.BackingPages();
+    const u64 first_off = virtual_addr & (16_KB - 1);
+    if (size > 0 && first_off + size <= 16_KB) {
+        if (auto* entry = backing_pages.find(virtual_addr >> 14); entry && *entry) {
+            std::memcpy(dest, *entry + first_off, size);
+        } else {
+            std::memset(dest, 0, size);
+        }
+        return;
+    }
     while (size) {
         const u64 page = virtual_addr >> 14;
-        const u64 offset_in_page = virtual_addr % 16_KB;
+        const u64 offset_in_page = virtual_addr & (16_KB - 1);
         const u64 copy_size = std::min<u64>(16_KB - offset_in_page, size);
         if (auto* entry = backing_pages.find(page); entry && *entry) {
             std::memcpy(dest, *entry + offset_in_page, copy_size);
@@ -163,41 +172,47 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
 
 bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     const VAddr virtual_addr = std::bit_cast<VAddr>(address);
+    const u64 offset_in_page = virtual_addr & (16_KB - 1);
+    if (size > 0 && offset_in_page + size <= 16_KB) {
+        if (auto* entry = impl.BackingPages().find(virtual_addr >> 14); entry && *entry) {
+            memcpy(*entry + offset_in_page, data, size);
+            return true;
+        }
+    }
     std::shared_lock lk{mutex};
     ASSERT_MSG(IsValidMapping(virtual_addr, size), "Attempted to access invalid address {:#x}",
                virtual_addr);
 
-    std::vector<VirtualMemoryArea> vmas_to_write;
+    bool wrote_any = false;
+    const auto* src = static_cast<const u8*>(data);
     auto current_vma = FindVMA(virtual_addr);
-    while (current_vma->second.Overlaps(virtual_addr, size)) {
-        if (!HasPhysicalBacking(current_vma->second)) {
+    while (current_vma != vma_map.end() && current_vma->second.Overlaps(virtual_addr, size)) {
+        const auto& vma = current_vma->second;
+        if (!HasPhysicalBacking(vma)) {
             break;
         }
-        vmas_to_write.emplace_back(current_vma->second);
-        current_vma++;
-    }
-
-    if (vmas_to_write.empty()) {
-        return false;
-    }
-
-    for (auto& vma : vmas_to_write) {
-        auto start_in_vma = std::max<VAddr>(virtual_addr, vma.base) - vma.base;
+        wrote_any = true;
+        const auto start_in_vma = std::max<VAddr>(virtual_addr, vma.base) - vma.base;
         auto phys_handle = std::prev(vma.phys_areas.upper_bound(start_in_vma));
-        for (; phys_handle != vma.phys_areas.end(); phys_handle++) {
+        for (; phys_handle != vma.phys_areas.end(); ++phys_handle) {
             if (!size) {
                 break;
             }
             const u64 start_in_dma =
                 std::max<u64>(start_in_vma, phys_handle->first) - phys_handle->first;
             u8* backing = impl.BackingBase() + phys_handle->second.base + start_in_dma;
-            u64 copy_size = std::min<u64>(size, phys_handle->second.size - start_in_dma);
-            memcpy(backing, data, copy_size);
+            const u64 copy_size = std::min<u64>(size, phys_handle->second.size - start_in_dma);
+            memcpy(backing, src, copy_size);
+            src += copy_size;
             size -= copy_size;
         }
+        if (!size) {
+            break;
+        }
+        ++current_vma;
     }
 
-    return true;
+    return wrote_any;
 }
 
 PAddr MemoryManager::PoolExpand(PAddr search_start, PAddr search_end, u64 size, u64 alignment) {

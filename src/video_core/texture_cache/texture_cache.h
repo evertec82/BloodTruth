@@ -140,8 +140,14 @@ public:
     void UpdateImage(ImageId image_id) {
         Image& image = slot_images[image_id];
         TouchImage(image);
-        TrackImage(image_id);
-        RefreshImage(image);
+        if (True(image.flags & ImageFlagBits::Registered) &&
+            (image.info.guest_address != image.track_addr ||
+             image.info.guest_address + image.info.guest_size != image.track_addr_end)) [[unlikely]] {
+            TrackImage(image_id);
+        }
+        if (True(image.flags & ImageFlagBits::Dirty) && image.info.num_samples <= 1) [[unlikely]] {
+            RefreshImage(image);
+        }
     }
 
     /// Resolves overlap between existing cache image and pending merged image
@@ -170,6 +176,20 @@ public:
         auto& image = slot_images[id];
         TouchImage(image);
         return image;
+    }
+
+    /// Fast O(1) validation for a cached (ImageId, image_uid) pair.
+    [[nodiscard]] Image* TryGetValidImage(ImageId id, u64 uid, u64 current_tick) {
+        if (!id || !slot_images.IsAllocated(id)) {
+            return nullptr;
+        }
+        auto& image = slot_images[id];
+        if (image.image_uid != uid || False(image.flags & ImageFlagBits::Registered)) {
+            return nullptr;
+        }
+        image.tick_accessed_last = current_tick;
+        TouchImage(image);
+        return &image;
     }
 
     /// Retrieves the image view with the specified id.
@@ -337,6 +357,10 @@ private:
 
     /// Touch the image in the LRU cache.
     void TouchImage(Image& image) {
+        if (image.lru_tick == gc_tick) {
+            return;
+        }
+        image.lru_tick = gc_tick;
         image_lru_cache.Touch(image, gc_tick);
     }
 
@@ -384,11 +408,23 @@ private:
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;
     std::mutex download_images_mutex;
+    std::atomic<bool> has_download_images{false};
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
     };
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+
+    struct SamplerFastEntry {
+        u64 raw0{};
+        u64 raw1{};
+        VAddr border_base{};
+        bool is_depth{};
+        bool valid{};
+        SamplerId id{};
+        vk::Sampler handle{};
+    };
+    std::array<SamplerFastEntry, 256> sampler_fast_cache{};
 };
 
 } // namespace VideoCore

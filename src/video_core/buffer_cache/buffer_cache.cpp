@@ -96,6 +96,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 BufferCache::~BufferCache() = default;
 
 void BufferCache::TickFrame() {
+    dma_sync_dirty.store(true, std::memory_order_release);
     if (std::exchange(fault_process_pending, false)) {
         fault_manager->ProcessFaultBuffer();
     }
@@ -105,6 +106,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, assume_locks);
     });
+    dma_sync_dirty.store(true, std::memory_order_release);
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
@@ -123,7 +125,14 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start);
         if (is_write) {
-            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            constexpr u64 CoalesceBytes = 256_KB;
+            const VAddr write_start =
+                std::max<VAddr>(Common::AlignDown(device_addr, CoalesceBytes), window_start);
+            const VAddr write_end =
+                std::min<VAddr>(std::max<VAddr>(write_start + CoalesceBytes, device_addr + size),
+                                window_end);
+            memory_tracker->MarkRegionAsCpuModified(write_start, write_end - write_start);
+            dma_sync_dirty.store(true, std::memory_order_release);
         }
     };
     if (assume_locks) {
@@ -134,49 +143,109 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    boost::container::small_vector<vk::BufferCopy, 1> copies;
+    struct BatchItem {
+        const Buffer* arena;
+        VAddr guest_addr;
+        u64 dst_offset;
+        u64 size;
+    };
+    boost::container::small_vector<BatchItem, 16> items;
+    boost::container::small_vector<std::pair<VAddr, u64>, 16> unmark_ranges;
     u64 total_size_bytes = 0;
-    const VAddr arena_base = arena->cpu_addr;
-    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
-        const auto add_download = [&](VAddr start, VAddr end) {
-            const u64 new_offset = start - arena_base;
-            const u64 new_size = end - start;
-            copies.push_back(vk::BufferCopy{
-                .srcOffset = new_offset,
-                .dstOffset = total_size_bytes,
-                .size = new_size,
-            });
-            // Align up to avoid cache conflicts
-            constexpr u64 align = 64ULL;
-            constexpr u64 mask = ~(align - 1ULL);
-            total_size_bytes += (new_size + align - 1) & mask;
-        };
-        gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
+
+    const auto add_item = [&](const Buffer* item_arena, VAddr start, VAddr end) {
+        const u64 new_size = end - start;
+        items.push_back({
+            .arena = item_arena,
+            .guest_addr = start,
+            .dst_offset = total_size_bytes,
+            .size = new_size,
+        });
+        constexpr u64 align = 64ULL;
+        constexpr u64 mask = ~(align - 1ULL);
+        total_size_bytes += (new_size + align - 1) & mask;
+    };
+
+    // 1. Collect all GPU-modified ranges in the requested faulting window.
+    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 range_sz) {
+        gpu_modified_ranges.ForEachInRange(address, range_sz, [&](VAddr start, VAddr end) {
+            add_item(arena, start, end);
+        });
+        gpu_modified_ranges.Subtract(address, range_sz);
     });
+    unmark_ranges.emplace_back(device_addr, size);
+
+    // 2. Coalesce all other small pending GPU-modified ranges (<= 2 MB each, <= 4 MB total)
+    // into this same scheduler.Finish() so subsequent CPU reads don't trigger repeated GPU stalls.
+    constexpr u64 MaxCoalesceRange = 2_MB;
+    constexpr u64 MaxCoalesceTotal = 4_MB;
+    boost::container::small_vector<std::pair<VAddr, u64>, 16> extra_ranges;
+    gpu_modified_ranges.ForEach([&](VAddr start, VAddr end) {
+        const u64 rsize = end - start;
+        if (rsize == 0 || rsize > MaxCoalesceRange || total_size_bytes + rsize > MaxCoalesceTotal) {
+            return;
+        }
+        if (memory_tracker->IsRegionGpuModified(start, rsize)) {
+            extra_ranges.emplace_back(start, rsize);
+        }
+    });
+    for (const auto& [rstart, rsize] : extra_ranges) {
+        const u32 r_first_block = rstart >> block_shift;
+        const u32 r_last_block = (rstart + rsize - 1) >> block_shift;
+        const auto* r_arena = GetArena(r_first_block, r_last_block);
+        if (!r_arena || rstart < r_arena->cpu_addr ||
+            rstart + rsize > r_arena->cpu_addr + r_arena->size_bytes) {
+            continue;
+        }
+        add_item(r_arena, rstart, rstart + rsize);
+        gpu_modified_ranges.Subtract(rstart, rsize);
+        unmark_ranges.emplace_back(rstart, rsize);
+    }
+
     if (total_size_bytes == 0) {
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         return;
     }
+
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
-    for (auto& copy : copies) {
-        copy.dstOffset += download.offset;
+
+    // Group copies by arena and issue all CopyBuffer commands before a single scheduler.Finish().
+    boost::container::small_vector<const Buffer*, 4> unique_arenas;
+    for (const auto& item : items) {
+        if (std::ranges::find(unique_arenas, item.arena) == unique_arenas.end()) {
+            unique_arenas.push_back(item.arena);
+        }
     }
-    runtime.CopyBuffer(arena, download.buffer, copies);
+    for (const Buffer* cur_arena : unique_arenas) {
+        boost::container::small_vector<vk::BufferCopy, 16> copies;
+        for (const auto& item : items) {
+            if (item.arena == cur_arena) {
+                copies.push_back(vk::BufferCopy{
+                    .srcOffset = item.guest_addr - cur_arena->cpu_addr,
+                    .dstOffset = download.offset + item.dst_offset,
+                    .size = item.size,
+                });
+            }
+        }
+        runtime.CopyBuffer(cur_arena, download.buffer, copies);
+    }
     scheduler.Finish();
 
     download.buffer->Invalidate(download.offset, download.size);
-    for (const auto& copy : copies) {
-        auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
+    for (const auto& item : items) {
+        auto* dst_addr = std::bit_cast<u8*>(item.guest_addr);
+        memory->TryWriteBacking(dst_addr, download.mapped + item.dst_offset, item.size);
     }
-    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+    for (const auto& [uaddr, usize] : unmark_ranges) {
+        memory_tracker->UnmarkRegionAsGpuModified(uaddr, usize, false);
+    }
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    if (!is_written && size <= STREAM_THRESHOLD &&
+        !gpu_modified_ranges.Intersects(device_addr, size)) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
@@ -212,16 +281,32 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
-void BufferCache::SynchronizeDmaBuffers(
-    const std::function<void(const Buffer*, u64, u64)>& on_range) {
-    fault_process_pending = true;
+void BufferCache::SyncDmaRangesIfDirty() {
+    if (!dma_sync_dirty.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    ++dma_epoch;
+    dma_arena_ranges.clear();
     for (const auto& range : resident_ranges) {
         const u64 page = range.start >> (ARENA_PAGE_BITS - block_shift);
         const VAddr device_addr = range.start << block_shift;
         const u64 size = (range.end - range.start) << block_shift;
         const auto* arena = address_space[page];
         SynchronizeMemory(arena, device_addr, size, false, false);
-        on_range(arena, arena->Offset(device_addr), size);
+        const u64 off = arena->Offset(device_addr);
+        const u64 end = off + size;
+        bool merged = false;
+        for (auto& ar : dma_arena_ranges) {
+            if (ar.arena == arena) {
+                ar.start = std::min(ar.start, off);
+                ar.end = std::max(ar.end, end);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            dma_arena_ranges.push_back({arena, off, end});
+        }
     }
 }
 
@@ -276,10 +361,17 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
         address_space[base_page + page] = new_arena;
     }
+    dma_sync_dirty.store(true, std::memory_order_release);
     return new_arena;
 }
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+    const u32 slot = static_cast<u32>((first_block ^ (last_block * 0x9e3779b9ULL)) & 255u);
+    auto& fast = resident_fast_cache[slot];
+    if (fast.valid && fast.first_block <= first_block && last_block <= fast.last_block) {
+        return;
+    }
+
     u32 resident_blocks{};
     IntervalList bind_ranges;
     resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
@@ -288,8 +380,10 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     });
 
     if (bind_ranges.Empty()) {
+        fast = {first_block, last_block, true};
         return;
     }
+    dma_sync_dirty.store(true, std::memory_order_release);
 
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
