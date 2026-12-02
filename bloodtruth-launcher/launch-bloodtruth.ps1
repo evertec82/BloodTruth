@@ -146,7 +146,7 @@ if (-not $NoGui -and -not $ValidateOnly) {
 }
 
 if (-not (Test-Path -LiteralPath $GamePath)) { throw 'The complete extracted CUSA11108 game is required at games/CUSA11108/files/uroot.' }
-if ((Get-FileHash -LiteralPath $GamePath).Hash -ne '9312B61DAF0AC023F66203F59BC3563497C26BF6E97199833B9B60CEF14B65F7') { throw 'This prototype requires Blood & Truth CUSA11108 version 1.00.' }
+if ((Get-FileHash -LiteralPath $GamePath).Hash -ne '5245704B5E9CB453349275E1DDB1975AC87AB75A0EC4EEAEB74AE16905B70DA1') { throw 'This prototype requires Blood & Truth CUSA11108 version 1.12.' }
 if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $GamePath -Parent) 'sce_sys/param.sfo'))) { throw 'The game metadata is missing.' }
 New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot 'user/log') -Force | Out-Null
 foreach ($name in @('config','users')) {
