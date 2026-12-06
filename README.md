@@ -19,7 +19,7 @@ Local testing reached gameplay after calibration and ran ~87-90 FPS at 2.0x reso
 
 1. Install the Microsoft Visual C++ 2015-2022 x64 runtime. A Vulkan-capable GPU, Windows x64, an active OpenXR runtime, and a VR headset with two tracked controllers are required.
 2. Extract the release ZIP into its own folder.
-3. Supply your own complete extracted **Blood & Truth CUSA11108 version 1.00** game, including matching metadata. Put `eboot.bin` at `games/CUSA11108/files/uroot/eboot.bin` relative to the folder containing `Play Blood and Truth.bat`. Keep the complete game directory structure, including `sce_sys/param.sfo`. Alternatively enter another extracted `eboot.bin` path in the launcher. This package does not extract PKG files.
+3. Supply your own complete extracted **Blood & Truth CUSA11108 version 1.12** game, including matching metadata. Put `eboot.bin` at `games/CUSA11108/files/uroot/eboot.bin` relative to the folder containing `Play Blood and Truth.bat`. Keep the complete game directory structure, including `sce_sys/param.sfo`. Alternatively enter another extracted `eboot.bin` path in the launcher. This package does not extract PKG files.
 4. Connect the headset, wake both controllers, and open `Play Blood and Truth.bat`. Select resolution and mirror FPS, then start.
 
 No game files, console firmware, saves, shader caches or personal logs are included. Only the exact supported game executable is accepted. Saves are created under `pc-vr/user/home/1000/savedata/`; logs are under `pc-vr/user/log/`. Keep the entire user folder when transferring your own progress between prototype installations.
