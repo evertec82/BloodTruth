@@ -179,6 +179,7 @@ struct Port {
     u64 period_us{0};
     u64 last_volume_check_us{0};
     float current_gain{-1.0f};
+    float limiter_gain{1.0f}; // the mix limiter's smoothed gain
     SpatialSource bed;
     u32 bed_channels{2};
     std::vector<s16> spatial_scratch;
