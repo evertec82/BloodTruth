@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -84,6 +86,9 @@ public:
         UpdateVolumeIfChanged();
         const u64 current_time = Kernel::sceKernelGetProcessTime();
         convert(ptr, internal_buffer, buffer_frames, nullptr);
+        if (ps4_downmix) {
+            LimitStereo(static_cast<float*>(internal_buffer), buffer_frames);
+        }
         HandleTiming(current_time);
 
         if ((output_count++ & 0xF) == 0) { // Check every 16 outputs
@@ -399,9 +404,36 @@ private:
         }
     }
 
+    // The levels the centre and the surround pairs are folded in at. A title mixes its dialogue
+    // into the centre channel, so SHADPS4_DOWNMIX_CENTER and SHADPS4_DOWNMIX_SURROUND (a
+    // multiplier, 1.0 by default) raise or lower them without a rebuild.
+    static float EnvLevel(const char* name, float fallback) {
+        const char* v = std::getenv(name);
+        if (v == nullptr) {
+            return fallback;
+        }
+        const float f = static_cast<float>(std::atof(v));
+        return f > 0.0f && f < 8.0f ? f : fallback;
+    }
     static constexpr float DOWNMIX_FRONT = 1.0f;
-    static constexpr float DOWNMIX_CENTER = 0.7071f;
-    static constexpr float DOWNMIX_SURROUND = 0.7071f;
+    static inline const float DOWNMIX_CENTER = 0.7071f * EnvLevel("SHADPS4_DOWNMIX_CENTER", 1.0f);
+    static inline const float DOWNMIX_SURROUND =
+        0.7071f * EnvLevel("SHADPS4_DOWNMIX_SURROUND", 1.0f);
+
+    // Front, centre and both surround pairs summed can reach about three times full scale, which
+    // the device clips: loud and scratchy, with speech (the centre) buried under the effects.
+    // What would pass full scale is turned down as a whole, smoothly, rather than clipped.
+    void LimitStereo(float* out, u32 frames) {
+        float gain = limiter_gain;
+        for (u32 i = 0; i < frames; i++) {
+            const float peak = std::max(std::abs(out[i * 2]), std::abs(out[i * 2 + 1]));
+            const float target = peak > 1.0f ? 1.0f / peak : 1.0f;
+            gain = target < gain ? target : gain + (target - gain) * 0.0004f;
+            out[i * 2] *= gain;
+            out[i * 2 + 1] *= gain;
+        }
+        limiter_gain = std::isfinite(gain) ? gain : 1.0f;
+    }
 
     static void DownmixS16_8CHToStereoPS4(const void* src, void* dst, u32 frames, const float*) {
         constexpr float INV = 1.0f / 32768.0f;
@@ -632,6 +664,7 @@ private:
     const bool is_std;
     // Set when the output device is stereo and we fold 5.1/7.1 ourselves.
     bool ps4_downmix{false};
+    float limiter_gain{1.0f};
     const std::array<int, 8> channel_layout;
 
     alignas(64) u64 period_us{0};
