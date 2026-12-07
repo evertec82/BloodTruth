@@ -74,9 +74,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-26]
+        os: [windows-2025, ubuntu-latest, macos-26]
         include:
-          - os: windows-latest
+          - os: windows-2025
             compiler_cxx: clang-cl
             compiler_c: clang-cl
           - os: ubuntu-latest
@@ -145,7 +145,7 @@ jobs:
         shell: bash
 
   windows-sdl:
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     needs: get-info
     steps:
     - uses: actions/checkout@v6
